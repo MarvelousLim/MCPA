@@ -1,4 +1,4 @@
-#include "baxterwu_lib.h"
+#include "bw_plan.h"
 
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
@@ -50,6 +50,7 @@ struct Summary {
 };
 
 struct Population {
+    BwPlan plan;
     mainMemoryPointers memory{};
     RngState* states = nullptr;
     size_t spin_bytes = 0;
@@ -57,7 +58,8 @@ struct Population {
     size_t stats_bytes = 0;
 
     explicit Population(const Params& params)
-        : spin_bytes(params.fullLatticeByteSize),
+        : plan(params, std::getenv("MCPA_KERNEL") ? std::getenv("MCPA_KERNEL") : "auto"),
+          spin_bytes(params.fullLatticeByteSize),
           row_bytes(params.singleIntRowByteSize),
           stats_bytes(params.replicaStatisticsByteSize) {
         if (cudaMalloc(&memory.spin, spin_bytes) != cudaSuccess
@@ -199,7 +201,7 @@ void launch_reference(Population& population, const Params& params, int U) {
 }
 
 void launch_candidate(Population& population, const Params& params, int U) {
-    equilibrate(population.states, population.memory, params, U);
+    population.plan.run(population.states, population.memory, params, U);
 }
 
 int ceiling_for(const Config& config, const Params& params) {
@@ -372,6 +374,8 @@ void apply_preset(Config& config) {
     } else if (config.preset == "production") {
         config.L = 36; config.R = 131072; config.n_steps = 2;
         config.warmups = 3; config.repeats = 10;
+    } else if (config.preset == "packed162") {
+        config.L = 162; config.R = 4096; config.n_steps = 10;
     } else if (config.preset == "working-set") {
         config.L = 162; config.R = 8192; config.n_steps = 1;
         config.warmups = 2; config.repeats = 7;
@@ -410,7 +414,7 @@ Config parse_args(int argc, char** argv) {
         else if (argument == "--help") {
             std::cout
                 << "Usage: mcpa_equilibrate_bench [options]\n"
-                << "  --preset smoke|production|working-set\n"
+                << "  --preset smoke|production|working-set|packed162\n"
                 << "  --variant both|reference|candidate\n"
                 << "  --regime open|frozen|mixed\n"
                 << "  --threads 128|256|512 --warmups N --repeats N\n"
@@ -546,6 +550,8 @@ int main(int argc, char** argv) {
         }
 
         Population population(params);
+        std::cerr << "candidate_group=" << population.plan.group()
+                  << " reason=" << population.plan.reason() << '\n';
         if (config.regime == "mixed") validate_mixed_fixture(population, params);
         if (config.check) {
             verify_equivalence(population, params, config, U);

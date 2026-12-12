@@ -1,4 +1,4 @@
-#include "../lib/baxterwu_lib.h"
+#include "../lib/bw_plan.h"
 #include "../lib/checkpoint.h"
 #include <cuda_runtime.h>
 #include <chrono>
@@ -213,12 +213,18 @@ static bool load_frozen_nsteps_schedule(
 
 /* ── Main ─────────────────────────────────────────────────────────────────── */
 
-int main(int argc, char* argv[]) {
-    if (argc < 7) {
+int main(int argc, char* argv[]) try {
+    const char* configured = std::getenv("MCPA_KERNEL");
+    std::string mode = configured ? configured : "auto";
+    if (argc >= 9 && std::string(argv[argc - 2]) == "--kernel") {
+        mode = argv[argc - 1];
+        argc -= 2;
+    }
+    if (argc < 7 || argc > 11 || (argc > 7 && std::string(argv[argc - 1]) == "--kernel")) {
         fprintf(stderr,
                 "Usage: %s seed L blocks threads nSteps heat"
                 " [checkpoint_dir|none] [checkpoint_hours] [detailed_limit]"
-                " [frozen_nsteps_schedule|none]\n"
+                " [frozen_nsteps_schedule|none] [--kernel auto|reference|packed|packed:N]\n"
                 "  detailed_limit: 0=header only, -1=all matching replicas,"
                 " positive=deterministic hash sample (default 1000)\n"
                 "  frozen_nsteps_schedule: two-column 'ceiling nSteps' table;"
@@ -244,9 +250,13 @@ int main(int argc, char* argv[]) {
     Params params;
     params.seed = atoi(argv[1]);
     params.L = atoi(argv[2]);
+    if (params.L < 3 || params.L % 3 || int64_t(params.L) * params.L > (INT_MAX - 2) / 2)
+        throw std::invalid_argument("Baxter-Wu requires L divisible by three and representable energies");
     params.N = params.L * params.L;
     params.blocks = atoi(argv[3]);
     params.threads = atoi(argv[4]);
+    if (params.blocks < 1 || params.threads < 1 || int64_t(params.blocks) * params.threads > INT_MAX)
+        throw std::invalid_argument("invalid replica count");
     params.R = params.blocks * params.threads;
     params.nSteps = atoi(argv[5]);
     params.fullLatticeByteSize = (size_t)params.R * (size_t)params.N * sizeof(int);
@@ -332,17 +342,7 @@ int main(int argc, char* argv[]) {
     // Check resume BEFORE opening files — "w" truncates immediately
     const bool will_resume = checkpoint_exists(chk_mgr);
 
-    // ── 2. Output files ───────────────────────────────────────────────────────
-    const char* outdir = "./datasets/2DBaxterWu";
-    if (!ensure_directory(outdir, "output")) return 2;
-    Files files = open_output_files(params, outdir, will_resume);
-    if (!output_files_ready(files)) {
-        close_output_files(files);
-        return 2;
-    }
-    if (!will_resume) initialize_print(files);
-
-    // ── 3. Allocate memory ────────────────────────────────────────────────────
+    // ── 2. Allocate memory ────────────────────────────────────────────────────
     mainMemoryPointers host{}, device{};
     host.spin = (int*)malloc(params.fullLatticeByteSize);
     CUDA_CHECK(cudaMalloc((void**)&device.spin, params.fullLatticeByteSize));
@@ -371,6 +371,20 @@ int main(int argc, char* argv[]) {
                 rng_state_bytes);
         return 2;
     }
+    BwPlan plan(params, mode, use_frozen_nsteps_schedule);
+    printf("model=baxter-wu policy=v1 requested=%s kernel=%s group=%d reason=%s L=%d R=%d nSteps=%d seed=%d\n",
+           mode.c_str(), plan.group() ? "packed" : "reference", plan.group(),
+           plan.reason(), params.L, params.R, params.nSteps, params.seed);
+    // ── 3. Output files ───────────────────────────────────────────────────────
+    const char* outdir = "./datasets/2DBaxterWu";
+    if (!ensure_directory(outdir, "output")) return 2;
+    Files files = open_output_files(params, outdir, will_resume);
+    if (!output_files_ready(files)) {
+        close_output_files(files);
+        return 2;
+    }
+    if (!will_resume) initialize_print(files);
+
     collect_gpu_metadata_after_setup(run_gpu_metadata);
 
     // ── 4. Initialise / resume ────────────────────────────────────────────────
@@ -458,7 +472,7 @@ int main(int argc, char* argv[]) {
                use_frozen_nsteps_schedule ? "frozen_1_over_acceptance" : "fixed");
 
         const auto equilibrate_wall_start = SteadyClock::now();
-        equilibrate(curand_states, device, equilibrate_params, U);
+        plan.run(curand_states, device, equilibrate_params, U);
         const double equilibrate_seconds = std::chrono::duration<double>(
             SteadyClock::now() - equilibrate_wall_start).count();
         equilibrate_total_seconds += equilibrate_seconds;
@@ -618,4 +632,7 @@ int main(int argc, char* argv[]) {
            percent(other_seconds));
     printf("====================\n");
     return 0;
+} catch (const std::exception& e) {
+    fprintf(stderr, "ERROR: %s\n", e.what());
+    return 2;
 }

@@ -196,8 +196,26 @@ the launcher stops unless the operator explicitly sets
 ```bash
 ./build/main_bw <seed> <L> <blocks> <threads> <nSteps> <heat> \
   [checkpoint_dir|none] [checkpoint_hours] [detailed_limit] \
-  [frozen_nsteps_schedule|none]
+  [frozen_nsteps_schedule|none] [--kernel auto|reference|packed|packed:N]
 ```
+
+The v1 selector runs once per process without timing trials. The CLI
+overrides `MCPA_KERNEL`. Default `auto` uses packed equilibration for fixed
+schedules with L ≥ 36, R ≥ 4096 and at least one sweep, when the int spin
+array reaches the GPU's L2 capacity and 128 packed rows fit in half L2.
+Each replica needs `4 * ceil(L² / 32)` temporary bytes. Round the number
+of rows fitting half L2 down to a power of two and cap at R. Auto uses the
+original path for smaller jobs, frozen schedules, experimental neighbor or
+grouped builds and insufficient scratch. Startup reports the request,
+actual route, group size, reason, seed and dimensions.
+
+`reference` forces the original spin storage. `packed` forces the estimated
+group with a 128-row floor capped at R. `packed:N` forces up to N rows.
+The two experimental compile-time variants reject forced packing.
+The GPU packs signs only during equilibration. Each thread consumes the
+same Philox words, including the final partial curand4 draw. Original
+int spins are restored before statistics, resampling or checkpointing.
+See the [local comparison and limitations](benchmarks/bw-auto/README.md).
 
 `detailed_limit` defaults to `1000`; use `0` for a header-only detailed file,
 `-1` for every replica matching an energy shell, or a positive value for that

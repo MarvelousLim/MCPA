@@ -83,7 +83,7 @@ run_pid=""
     exit 1
 }
 
-timeout 30s "${main_exe}" \
+MCPA_KERNEL="${MCPA_TEST_RESUME_KERNEL:-${MCPA_KERNEL:-auto}}" timeout 30s "${main_exe}" \
     "${seed}" "${L}" "${blocks}" "${threads}" "${nsteps}" "${heat}" \
     "${checkpoint_dir}" 24 >resumed.log
 

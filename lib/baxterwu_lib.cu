@@ -1,4 +1,7 @@
-#include "baxterwu_lib.h"
+#include "bw_plan.h"
+#include <charconv>
+#include <climits>
+#include <stdexcept>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
@@ -282,7 +285,8 @@ __device__ int suggest_spin_swap(int current_spin) {
     return -current_spin;
 }
 
-__global__ void equilibrate_kernel(curandStatePhilox4_32_10_t* curand_states, struct mainMemoryPointers device, struct Params params, int U) {
+template<bool packed>
+__global__ void equilibrate_kernel(curandStatePhilox4_32_10_t* curand_states, struct mainMemoryPointers device, struct Params params, int U, unsigned* bits) {
     /*---------------------------------------------------------------------------------------------
         Main Microcanonical Monte Carlo loop.  Performs update sweeps on each replica in the
         population
@@ -334,16 +338,21 @@ __global__ void equilibrate_kernel(curandStatePhilox4_32_10_t* curand_states, st
         if ((k & 3) == 0) rnd = curand4(&rng_state);
         int j = (int)(rv[k & 3] % (uint32_t)params.N);
 
-        int current_spin = device.spin[j + replica_shift];
-        int suggested_spin = suggest_spin_swap(current_spin);
-
+        // A thread owns one replica and reads current neighbors after every
+        // accepted move. The draw order, geometry and energy logic are shared.
+        unsigned* row = packed ? bits + size_t(r) * ((unsigned(params.N) + 31) / 32) : nullptr;
+        auto read = [&](int site) {
+            if constexpr (packed) return 2 * int((row[site / 32] >> (site % 32)) & 1u) - 1;
+            return device.spin[replica_shift + site];
+        };
+        const int current_spin = read(j);
 #if defined(MCPA_BW_NEIGHBOR_TABLE)
-        struct neiborsIndexes n_i = device.equilibration_neighbors[j];
+        const auto idx = device.equilibration_neighbors[j];
 #else
-        struct neiborsIndexes n_i = SLF(j, params);
+        const auto idx = SLF(j, params);
 #endif
-
-        struct neiborsValues n = SVLF(device, n_i, replica_shift);
+        const neiborsValues n{read(idx.left), read(idx.right), read(idx.up),
+                              read(idx.down), read(idx.diag_left), read(idx.diag_right)};
         int current_local_energy = local_energy(current_spin, n);
         int suggested_local_energy = -current_local_energy;
 
@@ -351,7 +360,8 @@ __global__ void equilibrate_kernel(curandStatePhilox4_32_10_t* curand_states, st
 
         if ((!params.heat && (suggested_energy < U)) || (params.heat && (suggested_energy > U))) {
             replica_energy = suggested_energy;
-            device.spin[j + replica_shift] = suggested_spin;
+            if constexpr (packed) row[j / 32] ^= 1u << (j % 32);
+            else device.spin[j + replica_shift] = suggest_spin_swap(current_spin);
             flip_count++;
         }
     }
@@ -366,11 +376,111 @@ DECLSPEC void equilibrate(void* curand_states, struct mainMemoryPointers device,
 #if defined(MCPA_BW_NEIGHBOR_TABLE)
     attach_equilibration_neighbors(device, params);
 #endif
-    equilibrate_kernel << < params.blocks, params.threads >> > ((curandStatePhilox4_32_10_t*)curand_states, device, params, U);
+    equilibrate_kernel<false><<<params.blocks, params.threads>>>(
+        (curandStatePhilox4_32_10_t*)curand_states, device, params, U, nullptr);
     CUDA_CHECK(cudaPeekAtLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 }
 
+
+namespace {
+template<bool pack>
+__global__ void convert_spins(int* spins, unsigned* bits, unsigned sites,
+                              unsigned words, size_t count) {
+    const unsigned lane = threadIdx.x % 32;
+    const size_t word = size_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+    if (word >= count) return;
+    const unsigned site = (word % words) * 32 + lane;
+    const size_t offset = (word / words) * sites + site;
+    if constexpr (pack) {
+        const unsigned mask = __ballot_sync(0xffffffffu, site < sites && spins[offset] > 0);
+        if (!lane) bits[word] = mask;
+    } else if (site < sites) {
+        spins[offset] = 2 * int((bits[word] >> lane) & 1u) - 1;
+    }
+}
+} // namespace
+
+BwPlan::BwPlan(Params p, const std::string& mode, bool scheduled)
+    : sites_(p.N), replicas_(p.R) {
+    if (mode == "reference") return;
+    const bool automatic = mode == "auto";
+    int requested = 0;
+    if (mode.compare(0, 7, "packed:") == 0) {
+        const char* end = mode.data() + mode.size();
+        auto parsed = std::from_chars(mode.data() + 7, end, requested);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || requested < 1)
+            throw std::invalid_argument("invalid packed group size");
+    } else if (!automatic && mode != "packed") {
+        throw std::invalid_argument("kernel must be auto, reference, packed or packed:N");
+    }
+#if defined(MCPA_BW_GROUPED_ATTEMPTS) || defined(MCPA_BW_NEIGHBOR_TABLE)
+    if (!automatic) throw std::invalid_argument("packed conflicts with experimental build");
+    reason_ = "experimental-build";
+    return;
+#endif
+    if (p.L < 3 || p.L % 3 || int64_t(p.L) * p.L != p.N || p.R <= 0 ||
+        p.nSteps < 0 || int64_t(p.N) * p.nSteps > INT_MAX)
+        throw std::invalid_argument("invalid Baxter-Wu shape or attempt count");
+    if (automatic && (scheduled || p.L < 36 || p.R < 4096 || p.nSteps < 1)) {
+        reason_ = scheduled ? "schedule" : "small-workload";
+        return;
+    }
+    int index;
+    cudaDeviceProp gpu{};
+    CUDA_CHECK(cudaGetDevice(&index));
+    CUDA_CHECK(cudaGetDeviceProperties(&gpu, index));
+    const size_t row = ((size_t(p.N) + 31) / 32) * sizeof(unsigned);
+    const size_t capacity = std::max(gpu.l2CacheSize, 0) / 2 / row;
+    if (automatic && (capacity < 128 || size_t(p.N) * p.R * sizeof(int) < size_t(gpu.l2CacheSize))) {
+        reason_ = "cache";
+        return;
+    }
+    int estimate = 128;
+    while (size_t(estimate) * 2 <= capacity) estimate *= 2;
+    group_ = std::min(p.R, requested ? requested : estimate);
+    const size_t bytes = size_t(group_) * row;
+    if ((bytes / sizeof(unsigned) + 7) / 8 > size_t(gpu.maxGridSize[0]))
+        throw std::invalid_argument("packed group exceeds launch capacity");
+    auto status = cudaMalloc(&bits_, bytes);
+    if (status == cudaErrorMemoryAllocation && automatic) {
+        cudaGetLastError();
+        group_ = 0;
+        reason_ = "insufficient-scratch";
+        return;
+    }
+    CUDA_CHECK(status);
+    if (automatic) reason_ = "cache-estimate";
+}
+
+BwPlan::~BwPlan() {
+    if (bits_) cudaFree(bits_);
+}
+
+void BwPlan::run(void* states, mainMemoryPointers d, Params p, int boundary) const {
+    if (p.N != sites_ || p.R != replicas_ || p.nSteps < 0 || int64_t(p.N) * p.nSteps > INT_MAX)
+        throw std::invalid_argument("invalid equilibration plan dimensions");
+    if (!group_) return equilibrate(states, d, p, boundary);
+    auto* rng = static_cast<curandStatePhilox4_32_10_t*>(states);
+    const unsigned words = (unsigned(p.N) + 31) / 32;
+    for (int remaining = replicas_; remaining > 0; remaining -= p.R) {
+        p.R = std::min(remaining, group_);
+        const size_t count = size_t(p.R) * words;
+        const unsigned grid = (count + 7) / 8;
+        convert_spins<true><<<grid, 256>>>(d.spin, bits_, p.N, words, count);
+        CUDA_CHECK(cudaPeekAtLastError());
+        equilibrate_kernel<true><<<1 + (p.R - 1) / p.threads, p.threads>>>(
+            rng, d, p, boundary, bits_);
+        CUDA_CHECK(cudaPeekAtLastError());
+        convert_spins<false><<<grid, 256>>>(d.spin, bits_, p.N, words, count);
+        CUDA_CHECK(cudaPeekAtLastError());
+        d.spin += size_t(p.R) * p.N;
+        d.E += p.R;
+        d.replica_statistics += p.R;
+        rng += p.R;
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+}
 
 DECLSPEC void swap(int* A, int i, int j) {
     int temp = A[i];

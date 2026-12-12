@@ -1,11 +1,12 @@
 #include <doctest/doctest.h>
 
-#include "baxterwu_lib.h"
+#include "bw_plan.h"
 
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
 
 #include <array>
+#include <stdexcept>
 #include <cstdint>
 #include <cstring>
 #include <numeric>
@@ -195,7 +196,7 @@ TEST_CASE("Energy kernel recognizes all four ground-state branches") {
 
 namespace {
 
-void check_equilibration_equivalence(bool heat, AcceptanceRegime regime) {
+void check_equilibration_equivalence(bool heat, AcceptanceRegime regime, const char* mode = "reference") {
     Params params = make_params(6, 64, 2, heat);
     const std::vector<int> initial = regime == AcceptanceRegime::mixed
         ? mixed_population(params)
@@ -236,7 +237,7 @@ void check_equilibration_equivalence(bool heat, AcceptanceRegime regime) {
     require_cuda(cudaMemcpy(reference_states, candidate_states, state_bytes,
                             cudaMemcpyDeviceToDevice));
 
-    equilibrate(candidate_states, candidate.memory, params, U);
+    BwPlan(params, mode).run(candidate_states, candidate.memory, params, U);
     reference_equilibrate_kernel<<<params.blocks, params.threads>>>(
         reference_states, reference.memory, params, U);
     require_cuda(cudaDeviceSynchronize());
@@ -293,7 +294,7 @@ void check_equilibration_equivalence(bool heat, AcceptanceRegime regime) {
     cudaFree(reference_states);
 }
 
-void check_partial_curand4_tail(bool heat) {
+void check_partial_curand4_tail(bool heat, const char* mode = "reference") {
         // L=3 and nSteps=1 give nine attempts: two full curand4 groups plus
         // one used value from a third group.  The remaining three values must
         // still advance the stored Philox state exactly as in the reference.
@@ -317,7 +318,7 @@ void check_partial_curand4_tail(bool heat) {
                                 cudaMemcpyDeviceToDevice));
 
         const int U = heat ? -2 * params.N - 2 : 2 * params.N + 2;
-        equilibrate(candidate_states, candidate.memory, params, U);
+        BwPlan(params, mode).run(candidate_states, candidate.memory, params, U);
         reference_equilibrate_kernel<<<params.blocks, params.threads>>>(
             reference_states, reference.memory, params, U);
         require_cuda(cudaDeviceSynchronize());
@@ -412,4 +413,21 @@ TEST_CASE("Tracked energy equals a full GPU recomputation") {
                             params.singleIntRowByteSize, cudaMemcpyDeviceToHost));
     CHECK(tracked == recomputed);
     cudaFree(states);
+}
+
+TEST_CASE("Packed BW partial groups preserve open frozen mixed and tail trajectories") {
+    const auto p = make_params(6, 64, 2);
+    CHECK(BwPlan(p, "auto").group() == 0);
+    CHECK_THROWS_AS(BwPlan(p, "packed:0"), std::invalid_argument);
+    if (std::string(BwPlan(p, "auto").reason()) == "experimental-build") {
+        CHECK_THROWS_AS(BwPlan(p, "packed"), std::invalid_argument);
+        return;
+    }
+    CHECK(BwPlan(p, "packed:13").group() == 13);
+    for (bool heat : {false, true}) {
+        for (auto regime : {AcceptanceRegime::open, AcceptanceRegime::frozen,
+                            AcceptanceRegime::mixed})
+            check_equilibration_equivalence(heat, regime, "packed:13");
+        check_partial_curand4_tail(heat, "packed:13");
+    }
 }

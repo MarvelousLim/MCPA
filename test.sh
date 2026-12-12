@@ -148,7 +148,7 @@ run_benchmark() {
     local preset="${1:-smoke}"
     if (($# > 0)); then shift; fi
     case "${preset}" in
-        smoke|production|working-set) ;;
+        smoke|production|working-set|packed162) ;;
         all)
             run_benchmark smoke "$@"
             run_benchmark production "$@"
@@ -156,7 +156,7 @@ run_benchmark() {
             return
             ;;
         *)
-            echo "ERROR: benchmark preset must be smoke, production, working-set, or all" >&2
+            echo "ERROR: benchmark preset must be smoke, production, working-set, packed162, or all" >&2
             return 2
             ;;
     esac
