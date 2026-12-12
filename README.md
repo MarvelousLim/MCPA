@@ -145,3 +145,24 @@ SIGKILL/restarts whose three files must match uninterrupted trajectories byte
 for byte. Process tests set `MCPA_DETERMINISTIC_TIMINGS=1` so timing fields are
 zero for that byte-identity oracle; normal production runs write measured wall
 times.
+
+## Deterministic replica-copy route
+
+Potts replica copying supports a coalesced CUDA path. One warp copies a
+replica's contiguous spin bytes. The auto policy selects it when `R >= 128`
+and `N >= 32`, and keeps the original path for smaller jobs. This affects
+only the physical copy after resampling. The source replicas are survivors
+with identity mappings, and unchanged destinations are skipped.
+
+Every run reports the policy, requested mode, selected route, and reason.
+Append `--copy reference` or `--copy coalesced` to override auto. The
+`MCPA_POTTS_COPY` environment variable accepts the same values. A command-line
+choice takes precedence. Invalid values fail before CUDA setup.
+
+On an RTX 4060 Laptop GPU, one matched q=4 run at L=16, R=8192, nSteps=10
+took 5.744 seconds with the reference copy and 5.124 seconds with auto, a
+1.12x total-run speedup. All three output files were byte identical with
+timing and GPU metadata made deterministic. This is one measurement, so it
+supports trying the conservative route on larger populations, not a general
+gain guarantee. Reproduce it with `python3 benchmarks/copy_route.py`.
+The CPU, CUDA trajectory, output, and checkpoint suites all passed.

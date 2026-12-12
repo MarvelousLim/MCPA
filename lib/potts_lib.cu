@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define CUDA_CHECK(ans) { gpu_assert((int)(ans), __FILE__, __LINE__); }
 
@@ -211,7 +212,7 @@ void equilibrate(void* curand_states, struct PottsMemoryPointers device,
     CUDA_CHECK(cudaPeekAtLastError());
 }
 
-static __global__ void update_replicas_kernel(
+static __global__ void update_replicas_reference_kernel(
         struct PottsMemoryPointers device, struct PottsParams params) {
     int r = threadIdx.x + blockIdx.x * blockDim.x;
     if (r >= params.R) return;
@@ -225,8 +226,39 @@ static __global__ void update_replicas_kernel(
     device.E[r] = device.E[source_r];
 }
 
+static __global__ void update_replicas_coalesced_kernel(
+        struct PottsMemoryPointers device, struct PottsParams params) {
+    constexpr int warp = 32;
+    const int lane = threadIdx.x & (warp - 1);
+    const int replica = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
+    if (replica >= params.R) return;
+    const int source = device.update[replica];
+    if (source == replica) return;
+    const size_t dst = static_cast<size_t>(replica) * params.N;
+    const size_t src = static_cast<size_t>(source) * params.N;
+    for (int site = lane; site < params.N; site += warp)
+        device.spin[dst + site] = device.spin[src + site];
+    if (lane == 0) device.E[replica] = device.E[source];
+}
+
 void update_replicas(struct PottsMemoryPointers device, struct PottsParams params) {
-    update_replicas_kernel<<<params.blocks, params.threads>>>(device, params);
+    const char* configured = getenv("MCPA_POTTS_COPY");
+    const char* mode = configured ? configured : "auto";
+    if (strcmp(mode, "auto") != 0 && strcmp(mode, "reference") != 0
+            && strcmp(mode, "coalesced") != 0) {
+        fprintf(stderr, "MCPA_POTTS_COPY must be auto, reference or coalesced\n");
+        std::abort();
+    }
+    const bool optimized = strcmp(mode, "coalesced") == 0
+        || (strcmp(mode, "auto") == 0 && params.R >= 128 && params.N >= 32);
+    if (optimized) {
+        constexpr int threads = 128;
+        const int replicas_per_block = threads / 32;
+        const int blocks = (params.R + replicas_per_block - 1) / replicas_per_block;
+        update_replicas_coalesced_kernel<<<blocks, threads>>>(device, params);
+    } else {
+        update_replicas_reference_kernel<<<params.blocks, params.threads>>>(device, params);
+    }
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaPeekAtLastError());
 }
