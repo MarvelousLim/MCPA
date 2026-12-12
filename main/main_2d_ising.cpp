@@ -1,4 +1,5 @@
 #include "mcpa/ising2d_cuda.hpp"
+#include "mcpa/ising2d_tuning.hpp"
 #include "mcpa/ising2d_checkpoint.hpp"
 #include "mcpa/ising2d_model.hpp"
 #include "mcpa/ising2d_resampling.hpp"
@@ -417,6 +418,10 @@ int run(int argc, char* argv[]) {
     if (shape.site_count > std::numeric_limits<int>::max() / sweeps)
         throw std::overflow_error("L^2*nSteps exceeds the engine attempt range");
 
+    const char* configured_kernel = std::getenv("MCPA_KERNEL");
+    const std::string kernel_mode = configured_kernel ? configured_kernel : "auto";
+    validate_kernel_mode(kernel_mode);
+
     int detailed_cap = 100;
     if (const char* cap = std::getenv("MCPA_DETAILED_CAP"))
         detailed_cap = parse_nonnegative_int(cap, "MCPA_DETAILED_CAP");
@@ -473,7 +478,6 @@ int run(int argc, char* argv[]) {
     const std::array<std::uint64_t, 3>* resume_offsets
         = restored.found ? &restored.state.output_offsets : nullptr;
     const auto run_output_paths = output_paths(output_directory, basename);
-    OutputFiles files = open_outputs(output_directory, basename, resume_offsets);
 
     std::cout << "2D Ising " << (heat_value ? "heating" : "cooling")
               << ": L=" << L << " N=" << shape.site_count
@@ -528,6 +532,18 @@ int run(int argc, char* argv[]) {
     }
     require_cuda(cudaDeviceSynchronize(), "initialize or restore population");
 
+    const auto tuning_start = Clock::now();
+    const EquilibrationPlan plan(device.engine, shape, sweeps, boundary, direction, kernel_mode);
+    std::cout << "Ising kernel=" << (plan.group_size() ? "packed" : "reference")
+              << " group=" << plan.group_size() << " reason=" << plan.reason()
+              << " gpu=" << properties.name << " L2_bytes=" << properties.l2CacheSize
+              << " trial_replicas=" << plan.trial_replicas()
+              << " trial_sweeps=" << plan.trial_sweeps()
+              << " selection_seconds=" << seconds_since(tuning_start) << std::endl;
+
+    // Finish selection before opening or truncating any output.
+    OutputFiles files = open_outputs(output_directory, basename, resume_offsets);
+
     const std::int64_t maximum_shells
         = model.maximum_energy() - model.minimum_energy() + 2;
     std::uint64_t shell_count = completed_shells;
@@ -544,7 +560,7 @@ int run(int argc, char* argv[]) {
         const auto shell_start = Clock::now();
 
         const auto equilibrate_start = Clock::now();
-        require_cuda(equilibrate(device.engine, shape, sweeps, boundary, direction),
+        require_cuda(plan.run(device.engine, boundary),
                      "launch equilibrate");
         require_cuda(cudaDeviceSynchronize(), "equilibrate");
         double equilibrate_seconds = seconds_since(equilibrate_start);

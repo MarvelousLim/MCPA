@@ -23,6 +23,7 @@ endif()
 add_library(mcpa_ising2d STATIC
     src/ising2d_model.cu
     src/ising2d_cuda.cu
+    src/ising2d_tuning.cu
     src/ising2d_resampling.cpp
     src/ising2d_checkpoint.cpp
 )
@@ -108,6 +109,10 @@ if(BUILD_TESTING AND MCPA_BUILD_TESTS)
         "Heating open trajectory matches the independent reference"
         "Heating frozen trajectory matches the independent reference"
         "Heating mixed trajectory matches the independent reference"
+        "CUDA automatic packed equilibration plan preserves odd-sized replicas"
+        "CUDA packed equilibration supports N=10000"
+        "CUDA equilibration plan rejects invalid mode strings"
+        "CUDA automatic plan benchmarks disposable replicas"
     )
 
     foreach(case_name IN LISTS MCPA_ISING2D_CUDA_CASES)

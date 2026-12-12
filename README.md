@@ -75,6 +75,76 @@ copied; Philox streams and per-call flip counters stay attached to destination
 slots. Thus resampling does not alter the equilibration RNG-consumption
 contract above.
 
+## Automatic CUDA kernel selection
+
+The simulator selects an equilibration kernel once after initialization or
+checkpoint restore. Existing command lines use `MCPA_KERNEL=auto`. The library
+function `equilibrate` remains the original byte-spin implementation.
+
+| MCPA_KERNEL | Behavior |
+|---|---|
+| `auto` | Compare the byte kernel and packed groups on copies of the current state. |
+| `reference` | Always use the byte kernel. No tuning. |
+| `packed` | Use the cache-based initial group estimate without timing. |
+| `packed:8192` | Force a positive group size, capped at R. No tuning. |
+
+For example, the following commands show the default and override. Use separate
+output directories when comparing runs with the same parameters.
+
+```bash
+MCPA_OUTPUT_ROOT=auto-run ./build/main_2d_ising 173 100 512 256 10 0 none
+MCPA_OUTPUT_ROOT=base-run MCPA_KERNEL=reference ./build/main_2d_ising 173 100 512 256 10 0 none
+```
+
+Only this engine's binary ±1 spins are supported. Each packed group temporarily
+stores 32 spins per word. One thread advances one replica in original order.
+The kernel unpacks to the usual byte array before resampling or measurement.
+The group size never changes R, L, sweep count, RNG streams, checkpoint schema
+or sampling. Both the generic L path and the L=100 specialization use the same
+periodic neighbors and strict constraints.
+
+The initial group estimate is a power of two targeting half the active GPU's
+L2 capacity, with a 128-replica minimum before capping at R. Auto tests
+half, center, double and the trial population, clamping to the available
+sample. It skips trials below 128 replicas or one million attempted flips.
+Temporary device arrays are budgeted at most 384 MiB or half the available
+memory, whichever is smaller. At most 32768 replicas are copied, and the
+trial limits sweeps to about 134 million attempts in total, with at least
+one sweep. These are startup cost controls. All real shells use all replicas
+and all requested sweeps.
+
+Each candidate must match the reference on the trial spins, energy, flip
+counts and Philox bytes. The tuner compares median CUDA event times from
+three runs including packing and unpacking. The packed winner must reduce
+time by more than 2%. A mismatch or insufficient trial memory selects the
+reference. CUDA execution errors propagate. Forced packed modes fail if
+their scratch allocation cannot be satisfied.
+
+The startup log reports the selected group (zero means reference), GPU,
+trial size, decision reason and selection time. Selection is outside the
+per-shell timers. The plan lasts for this process only. Restarting retunes
+from the restored boundary. A fresh run samples the open first shell, so
+the chosen group may not be fastest at every later acceptance rate. Use
+an explicit mode for repeatable performance experiments.
+
+### Local validation
+
+On the RTX 4060 Laptop GPU (SM 89, CUDA 12.4.131, GCC 11.4), auto selected
+8192 in both directions on the L=100, R=131072, ten-sweep mixed fixture
+recorded in commit 37541bb, under
+`optimization/results/2026-12-12/ising2d/packed100`. A temporary driver
+called the plan on that fixture. Trials used 16384 replicas and one sweep.
+Selection took 1.39 s cooling and 1.66 s heating. Each ten-sweep call
+reproduced the reference total of 4173824280 accepted flips. This check
+covered the total, while the CUDA tests compare individual states.
+
+All 34 tests passed. The four process tests also passed with
+`MCPA_KERNEL=packed:7`. With deterministic timing and metadata enabled,
+reference, auto and packed:257 runs at seed 173, L=12, R=16384 and one
+sweep produced identical tables through the ±288 endpoints. The next
+performance check is to compare selections across multiple seeds and
+real later shells on the intended GPU.
+
 ## Functional simulator and output
 
 The production entry point is:

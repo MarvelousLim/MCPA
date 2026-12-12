@@ -2,6 +2,7 @@
 
 #include "mcpa/ising2d_cuda.hpp"
 #include "mcpa/ising2d_checkpoint.hpp"
+#include "mcpa/ising2d_tuning.hpp"
 
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
@@ -27,6 +28,7 @@ using mcpa::ising2d::PhiloxState;
 using mcpa::ising2d::ReplicaIndex;
 using mcpa::ising2d::Spin;
 using mcpa::ising2d::WalkDirection;
+using mcpa::ising2d::EquilibrationPlan;
 
 constexpr int reference_threads = 64;
 
@@ -323,6 +325,18 @@ void check_trajectory(WalkDirection direction, TrajectoryKind kind,
     fixture.compare_everything();
     fixture.require_domain_and_energy();
 
+    // Exercise the packed path against the same independent oracle in
+    // open, mixed and frozen regimes, including a partial final group.
+    EquilibrationPlan plan(fixture.production(), fixture.shape(), sweeps,
+                           boundary, direction, "packed:11");
+    require_cuda(plan.run(fixture.production(), boundary), "packed trajectory");
+    reference_equilibrate<<<reference_blocks(fixture.shape().replicas), reference_threads>>>(
+        fixture.reference(), fixture.shape(), sweeps, boundary,
+        direction == WalkDirection::heating);
+    synchronize("packed trajectory reference");
+    fixture.compare_everything();
+    fixture.require_domain_and_energy();
+
     FlipCount total_flips = 0;
     for (FlipCount count : fixture.flips(fixture.production())) total_flips += count;
     const FlipCount total_attempts
@@ -334,6 +348,53 @@ void check_trajectory(WalkDirection direction, TrajectoryKind kind,
         ISING_REQUIRE(total_flips > 0);
         ISING_REQUIRE(total_flips < total_attempts);
     }
+}
+
+void check_equilibration_plan(int L, int replicas, int sweeps,
+                              const std::string& mode,
+                              WalkDirection direction) {
+    DeviceFixture fixture(L, replicas);
+    fixture.initialize(0x918273645ULL + static_cast<unsigned>(L));
+    fixture.initialize_population();
+    const Energy boundary = direction == WalkDirection::cooling
+        ? 2 * static_cast<Energy>(fixture.shape().site_count) + 1
+        : -2 * static_cast<Energy>(fixture.shape().site_count) - 1;
+
+    // Constructing and selecting a plan must leave the live population alone.
+    fixture.compare_everything();
+    EquilibrationPlan plan(fixture.production(), fixture.shape(), sweeps,
+                           boundary, direction, mode);
+    fixture.compare_everything();
+    ISING_REQUIRE(plan.group_size() >= 0);
+    ISING_REQUIRE(plan.group_size() <= replicas);
+    if (mode == "reference") ISING_REQUIRE(plan.group_size() == 0);
+    if (mode == "packed:9999")
+        ISING_REQUIRE(plan.group_size() == replicas);
+    if (mode == "packed:11")
+        ISING_REQUIRE(plan.group_size() == std::min(11, replicas));
+    if (mode == "packed") ISING_REQUIRE(plan.group_size() > 0);
+
+    require_cuda(plan.run(fixture.production(), boundary),
+                 "run selected equilibration plan");
+    reference_equilibrate<<<reference_blocks(replicas), reference_threads>>>(
+        fixture.reference(), fixture.shape(), sweeps, boundary,
+        direction == WalkDirection::heating);
+    require_cuda(cudaPeekAtLastError(), "launch tuning-plan reference");
+    synchronize("tuning-plan reference");
+    fixture.compare_everything();
+    fixture.require_domain_and_energy();
+
+    // A cached plan must remain valid for subsequent shells and consume the
+    // same next RNG words as the independent reference.
+    require_cuda(plan.run(fixture.production(), boundary),
+                 "repeat selected equilibration plan");
+    reference_equilibrate<<<reference_blocks(replicas), reference_threads>>>(
+        fixture.reference(), fixture.shape(), sweeps, boundary,
+        direction == WalkDirection::heating);
+    require_cuda(cudaPeekAtLastError(), "launch repeated tuning-plan reference");
+    synchronize("repeated tuning-plan reference");
+    fixture.compare_everything();
+    fixture.require_domain_and_energy();
 }
 
 } // namespace
@@ -614,4 +675,66 @@ ISING_TEST_CASE("Heating frozen trajectory matches the independent reference") {
 
 ISING_TEST_CASE("Heating mixed trajectory matches the independent reference") {
     check_trajectory(WalkDirection::heating, TrajectoryKind::mixed, 9203);
+}
+
+ISING_TEST_CASE("CUDA automatic packed equilibration plan preserves odd-sized replicas") {
+    // L=5 gives 25 spins, so each packed replica has a partial final word.
+    // R=37 also leaves a partial final group for explicit group size 11.
+    for (const std::string mode : {"auto", "reference", "packed", "packed:11",
+                                   "packed:9999"}) {
+        check_equilibration_plan(5, 37, 3, mode,
+                                 WalkDirection::cooling);
+        check_equilibration_plan(5, 37, 3, mode,
+                                 WalkDirection::heating);
+    }
+}
+
+ISING_TEST_CASE("CUDA packed equilibration supports N=10000") {
+    // The last packed word contains only 16 of its 32 bits for L=100.
+    check_equilibration_plan(100, 19, 1, "auto",
+                             WalkDirection::cooling);
+    check_equilibration_plan(100, 19, 1, "packed:7",
+                             WalkDirection::heating);
+}
+
+ISING_TEST_CASE("CUDA automatic plan benchmarks disposable replicas") {
+    // This workload clears the auto-tuner's minimum-work threshold while
+    // keeping the trial population small enough for a fast correctness test.
+    constexpr int replicas = 257;
+    constexpr int sweeps = 1;
+    DeviceFixture fixture(100, replicas);
+    fixture.initialize(554433);
+    fixture.initialize_population();
+    const Energy boundary = 0;
+    fixture.compare_everything();
+    EquilibrationPlan plan(fixture.production(), fixture.shape(), sweeps,
+                           boundary, WalkDirection::cooling, "auto");
+    ISING_REQUIRE(plan.trial_replicas() > 0);
+    ISING_REQUIRE(std::string(plan.reason()) == "timed" ||
+                  std::string(plan.reason()) == "reference-within-2pct");
+    fixture.compare_everything();
+
+    for (int call = 0; call < 2; ++call) {
+        require_cuda(plan.run(fixture.production(), boundary),
+                     "run automatically selected plan");
+        reference_equilibrate<<<reference_blocks(replicas), reference_threads>>>(
+            fixture.reference(), fixture.shape(), sweeps, boundary, false);
+        require_cuda(cudaPeekAtLastError(), "launch auto-plan reference");
+        synchronize("automatic plan comparison");
+        fixture.compare_everything();
+        fixture.require_domain_and_energy();
+    }
+}
+
+ISING_TEST_CASE("CUDA equilibration plan rejects invalid mode strings") {
+    for (const std::string mode : {"", "automatic", "packed:0", "packed:-1",
+                                   "packed:nope", "reference:8"}) {
+        bool rejected = false;
+        try {
+            mcpa::ising2d::validate_kernel_mode(mode);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        ISING_REQUIRE(rejected);
+    }
 }
