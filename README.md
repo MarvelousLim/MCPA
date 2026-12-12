@@ -15,6 +15,8 @@ must use the `mcpa_ising2d` library. Its pure model contract is in
 `include/mcpa/ising2d_model.hpp`; its first stochastic CUDA engine interface is
 in `include/mcpa/ising2d_cuda.hpp`.
 
+[Which optimization will my run use?](#automatic-route-map)
+
 ## Model contract
 
 - The lattice is an `L x L` square torus in row-major order, with `L >= 3`.
@@ -125,11 +127,42 @@ the byte kernel. These thresholds are heuristics. The estimate does not
 guarantee the fastest group on every GPU. Forced packed modes use a
 128-replica floor for the estimate or the requested group, capped at R.
 
-For example, L=100 uses 1252 bytes per packed replica. Half of a 32 MiB L2
-holds 13400 such replicas. With R=131072 and ten sweeps, auto picks 8192.
-This agrees with the best measured group in the earlier local sweep.
+### Automatic route map
 
-Only `MCPA_KERNEL=benchmark` runs trials. It uses the same small-work cutoff
+For **one seed, 10 sweeps and 32 MiB of L2**, look up the lattice side L
+and the replica count R (blocks × threads). `ref` means byte spins.
+**Numbers** give the packed group size in replicas, assuming the population and scratch fit in GPU memory.
+These are selector predictions, not timings.
+
+| L ↓ / R → | 512 | 4,096 | 8,192 | 32,768 | 131,072 |
+|---:|---:|---:|---:|---:|---:|
+| 16 | ref | ref | ref | ref | **131,072** |
+| 32 | ref | ref | ref | **32,768** | **131,072** |
+| 64 | ref | ref | **8,192** | **32,768** | **32,768** |
+| 100 | ref | **4,096** | **8,192** | **8,192** | **8,192** |
+| 160 | ref | **4,096** | **4,096** | **4,096** | **4,096** |
+| 384 | **512** | **512** | **512** | **512** | **512** |
+
+At **L = 100, R = 131,072**, each packed replica takes 1,252 bytes.
+Half the cache holds 13,400 replicas. Rounding down gives 8,192, so the
+kernel processes 16 groups without changing the population. Look for
+`kernel=packed group=8192 reason=cache-estimate` at startup.
+
+Increasing `nSteps` can clear the work threshold. It cannot change whether
+the byte population fits in L2. For example, L = 100 and R = 512 still
+use byte spins at 100 sweeps. On a GPU with a different L2 size, use the
+[selector formula](src/ising2d_tuning.cu) above.
+
+**Several seeds.** With eight seeds, L = 16, R = 128, no checkpoints,
+32 MiB L2 and 24 streaming multiprocessors, one sweep gives
+`execution=batch` with `width=8`. At 10 sweeps the same package still
+batches. At 31 sweeps each walk exceeds one million attempts, so the
+[package policy](include/mcpa/ising2d_execution.hpp) runs them serially.
+The width counts seeds, while the packed group counts replicas per seed.
+
+### Optional benchmark mode
+
+Only `--kernel benchmark` or `MCPA_KERNEL=benchmark` requests trials. It uses the same small-work cutoff
 and tests half, center, double and the trial population, clamped to the
 sample. Temporary arrays use at most 384 MiB or half the available memory,
 whichever is smaller. It copies at most 32768 replicas and limits trial
