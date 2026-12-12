@@ -1,36 +1,149 @@
-# Microcanonical Population Annealing: 1D Ising branch
+# MCPA · 1D Ising
 
-The maintained CUDA simulator is `src/ising1d_simulation.cu`. It evolves Ising
-spins `sigma_i in {-1,+1}` on a one-dimensional periodic ring with
+This branch simulates microcanonical population annealing for the nearest-neighbor Ising model on a periodic one-dimensional ring. The production program runs on CUDA. It supports cooling, checkpoint recovery and consecutive seed packages.
+
+[Build](#build) · [Run](#run) · [Spin storage](#spin-storage) · [Optimizations](#optimizations) · [Output](#output) · [Checkpoints](#checkpoints) · [Tests](#tests)
+
+## Model
+
+For spins σᵢ ∈ {−1, +1}, the energy is
 
 ```text
-H = -sum_i sigma_i sigma_(i+1).
+H = -sum_i sigma_i sigma_(i+1), with periodic indexing.
 ```
 
-For a ring of `N` spins with `w` domain walls, `w` is even and
-`E=-N+2w`. The exact degeneracy is `g(E)=2*C(N,w)` for even `w`.
-The two uniform states are the ground states at `E=-N`.
+For a ring with N sites and w domain walls, w is even and `E = -N + 2w`. The exact degeneracy at that energy is `g(E) = 2 * binomial(N,w)` for even w. The two uniform configurations are the ground states at `E = -N`.
 
-Obsolete notebooks, figures, IDE metadata, and alternate CUDA experiments were
-removed from the maintained tree; their provenance remains available in Git
-history.
+The engine initializes a population of R replicas, evolves each replica for `nSteps` sweeps of N random-site attempts per sweep, selects energy shells, and resamples surviving replicas. Cooling starts from the outside-spectrum ceiling `U = N + 2`. The strict `E_new < U` rule therefore includes the positive-energy part of both odd and even ring spectra. A completed or fully culled run records one final `culling_factor=1` row and stops.
 
-[Which optimization will my run use?](#automatic-execution-routes)
+Parent selection uses an explicit PCG32 state seeded from `run_number`. Parents remain uniform draws with replacement from surviving replicas. This differs from builds using implementation-defined libc `rand()`, so those builds do not generate the same seeded trajectories. Checkpoints retain all PCG32 and Philox state for exact continuation.
 
 ## Build
 
-Requirements: CMake 3.22 or newer, CUDA Toolkit 12.4, and a C++17 host
-compiler. The default Linux wrapper selects CUDA 12.4 and GCC 11.
+Use Linux, CMake 3.22 or newer, CUDA 12.4 with cuRAND, and GCC 11.
+The CPU tests still need the CUDA toolkit to build. Simulations and GPU
+tests require an NVIDIA GPU. From the repository root, run
 
 ```bash
-cmake -S . -B build \
-  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.4/bin/nvcc \
-  -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-11 \
-  -DCMAKE_CXX_COMPILER=/usr/bin/g++-11
+./test.sh cpu
 cmake --build build --target main_1d_ising
 ```
 
-## Exact CPU tests
+The first command configures CMake and runs the CPU tests. The second
+builds the simulator. The scripts default to architecture 70. To target
+a different GPU, set `MCPA_CUDA_ARCHITECTURES` before configuring
+(for example, `export MCPA_CUDA_ARCHITECTURES=89` for an RTX 4060).
+Use `CUDACXX` and `CXX` to override the compiler paths.
+
+Build the historical L-squared compatibility executable with:
+
+```bash
+cmake --build build --target main_1d_ising_legacy_l_squared
+```
+
+## Run
+
+Use a fresh output location for each new run. The examples below assume
+the default build directory.
+
+The canonical interface takes the ring site count N directly:
+
+```text
+./build/main_1d_ising run_number N blocks threads nSteps [checkpoint_dir|none [checkpoint_shell_interval]] [--runs COUNT] [--execution auto|serial]
+```
+
+For a small cooling walk with 8 sites, 128 replicas, one sweep per shell, and checkpoints disabled:
+
+```bash
+./build/main_1d_ising 173 8 1 128 1 none
+```
+
+`R = blocks × threads`, so this example has R=128 replicas. `run_number` is a nonnegative seed. N, blocks, threads, and `nSteps` must be positive, N must be at least 3, threads cannot exceed 1024, and checked products must fit the supported integer range. The first five arguments are required. If a checkpoint directory is supplied, the checkpoint interval defaults to one copied shell.
+
+The program writes to `datasets/test` and stops before simulation if the output files cannot be opened. `--help` prints the command form. The detailed output cap defaults to 100 rows per shell. Set `MCPA_DETAILED_CAP=0` for header-only detailed output or `MCPA_DETAILED_CAP=-1` for every replica matching a shell. Other negative values and malformed integers fail before output creation. The cap is part of checkpoint identity.
+
+The separate `main_1d_ising_legacy_l_squared` executable accepts `L` and sets `N=L²` for old scripts:
+
+```bash
+./build/main_1d_ising_legacy_l_squared 173 3 1 128 1 none
+```
+
+That command simulates a 9-site ring. It does not create a two-dimensional lattice. Prefer the canonical executable for new runs.
+
+### Seed and cooling rules
+
+Use `--runs COUNT` to process consecutive seeds in one process. For example, `./build/main_1d_ising 173 8 1 128 1 none --runs 8` processes seeds 173 through 180. Each walk has its own RNG state, population, outputs, and stopping condition. Fresh package output names are checked before the package starts. Checkpoint packages resume each seed independently.
+
+## Spin storage
+
+The live ring and CUDA updates use one signed byte per site, or `R × N`
+bytes for spins. Each thread advances one replica. Its sites are contiguous
+in memory. Initialization, measurement and replica copying use the same
+layout.
+
+The [checkpoint writer](src/checkpoint_1d.cpp) stores −1 as a zero bit and
++1 as a one bit. The spin payload takes `ceil(R × N / 8)` bytes. Loading
+expands the bits back to bytes before the next update.
+
+### Compare the five models
+
+The values below are **bits per spin**. Live storage holds the population
+between shells. The update column shows what the equilibration kernel
+uses. Checkpoint sizes exclude padding, energies, RNG state and metadata.
+
+| Model | Live | Update | Checkpoint | Automatic optimization |
+|---|---:|---:|---:|---|
+| [1D Ising](https://github.com/MarvelousLim/MCPA/tree/1DIsing#optimizations) | 8 | 8 | 1 | Reuse the CUDA context across seeds |
+| [2D Ising](https://github.com/MarvelousLim/MCPA/tree/2DIsing#optimizations) | 8 | 8 or 1 | 8 | Batch small walks or pack one walk in groups |
+| [Baxter–Wu](https://github.com/MarvelousLim/MCPA/tree/2DBaxterWu#optimizations) | 32 | 32 or 1 | 2 | Pack groups sized for the GPU cache |
+| [Blume–Capel](https://github.com/MarvelousLim/MCPA/tree/2DBlumeCapel#optimizations) | 32 | 32 | 2 | Reuse the CUDA context across seeds |
+| [Potts](https://github.com/MarvelousLim/MCPA/tree/2DPotts_v2#optimizations) | 8 | 8 | 8 | Copy resampled replicas with one warp per row |
+
+One bit distinguishes two spin values. Blume–Capel needs three values,
+and Potts supports up to four. Even for binary spins, temporary packing
+does not remove the live population from GPU memory.
+
+## Optimizations
+
+### Automatic execution routes
+
+The deterministic execution policy selects how consecutive seeds share a process. Ring length N, replica count R, sweep count, and GPU cache size do not affect the route. No timing trials are run.
+
+| Request | Startup `execution` | Startup `reason` |
+|---|---|---|
+| One seed, default `auto` | `serial` | `single-run` |
+| Multiple seeds, default `auto` | `serial-package` | `shared-cuda-context` |
+| `--execution serial` | `serial` or `serial-package` | `single-run` or `shared-cuda-context` |
+
+All walks in a package share one CUDA context. The startup line reports requested and selected modes, `width=1`, run count, and reason. A `width` of one means seeds are not being advanced together in one GPU kernel.
+
+For example, the eight-seed command above reports `execution=serial-package`, `execution_requested=auto`, `width=1`, and `reason=shared-cuda-context`.
+
+Sharing a context saves startup time across walks. The update kernel stays the same. `auto` and `serial` are the only accepted execution modes.
+
+## Output
+
+Each run owns three tab-separated files named from N, R, `nSteps`, and `run_number` under `datasets/test`:
+
+- `_main.txt` records energy, culling factor, genealogy summary, exact cull counts, status, `nSteps`, shell equilibration time, and compact post-resampling genealogy. GPU metadata is written on the first data row. Later rows use `NA` in those columns.
+- `_agg_stats.txt` records the zero-based shell, selected population, accepted-flip sum, mean and rate, magnetization (`M`, `|M|`, `M²`) sums and means, and family diagnostics from the pre-resampling family snapshot.
+- `_detailed_stats.txt` records shell, energy, replica, pre-resampling family, flips, `M`, `|M|`, `M²`, total matching population, detailed cap, and sampling policy. The `first_matching_replica_indices` policy scans indices in ascending order until it reaches the cap.
+
+The current schema is output format version 3. It replaces the historical six split tables and `time.txt`. Automatic compatibility with that older layout is not provided.
+
+## Checkpoints
+
+Checkpointing is off by default. Enable it by providing a directory in the optional sixth positional argument. The default save interval is one copied shell. A positive interval can be supplied as the seventh positional argument:
+
+```bash
+./build/main_1d_ising 173 8 1 128 1 checkpoints 1
+```
+
+Use literal `none` in place of `checkpoints` to disable checkpointing. A snapshot is written at a population boundary after `updateReplicas` completes, before entering the next cooling shell.
+
+Format `MCPA1DI1/3` stores a one-bit-per-spin checkpoint payload, exact integer energies, family labels and energy order, current shell limit, completed shell count, detailed cap, output offsets for the three live files, the opaque Philox state bytes, and both 64-bit PCG32 state words. CRC32 covers the header and payload. Writes sync a temporary file before rotating the previous generation. Recovery tries current, previous, then complete temporary generations. An invalid checkpoint set fails safely. After clean completion a `.done` marker makes a later invocation exit successfully without changing completed outputs. A changed detailed cap is incompatible with the saved run.
+
+## Tests
 
 ```bash
 ./test.sh cpu
@@ -40,140 +153,10 @@ cmake --build build --target main_1d_ising
 ./test.sh list
 ```
 
-Each oracle is a separately named CTest contract. The suite compares exhaustive
-and analytic densities of states for odd and even rings, checks the `2^N` state
-count and twofold ground state, verifies even wall parity and `E=-N+2w`, checks
-local flip deltas against full recomputation, tests periodic neighbors, and
-checks strict cooling-shell selection.
+The named CPU oracle tests compare exhaustive and analytic densities of states for odd and even rings, verify the `2^N` state count and twofold ground-state degeneracy, check even domain-wall parity and `E=-N+2w`, compare local flip energy changes with full recomputation, test periodic neighbors, and check strict cooling-shell selection.
 
-Successful configure/build chatter is suppressed by `test.sh`; each selected
-contract runs separately and emits its verdict immediately. Interactive
-terminals show **PASSED** in green, **FAILED** in red, and **SKIPPED** in
-yellow; redirected output stays plain. Set `MCPA_COLOR=always|never` to
-override automatic colour detection. Full captured diagnostics are printed
-only after a failure. `list` retains CTest's readable contract listing.
+CUDA tests use small odd- and even-N fixtures. They compare initialization with an independent Philox reference, recompute tracked energies from every ring, and compare updated spins, energies, and Philox bytes with the inherited trajectory. Without an accessible NVIDIA GPU, CTest reports the GPU tests as `Skipped` with return code 77.
 
-The CUDA suite uses small directly callable odd- and even-`N` kernel fixtures.
-It checks initialization against an independent Philox reference, recomputes
-every tracked energy from the ring configuration, and compares cooling spins,
-energies, and every Philox state byte after the inherited one-draw-per-attempt
-trajectory. A machine without an accessible NVIDIA GPU reports these tests as
-CTest `Skipped` (return code 77), not failed.
+`./test.sh checkpoint` includes CPU round trips, CRC corruption, generation rotation, temporary-file recovery, and done-marker tests. When a GPU is available, it also interrupts and resumes a real process, verifies exact deterministic output fields, checks that changing the detailed cap fails without touching outputs, and confirms completed reruns are no-ops. Shell timing and one-time free-memory metadata may vary between processes.
 
-## Inherited CLI and the L-to-N ambiguity
-
-```bash
-./build/main_1d_ising run_number N blocks threads nSteps
-```
-
-`main_1d_ising` is the canonical interface: `N` is the explicit number of ring
-sites. All integer arguments are validated, `N>=3`, `blocks*threads` is checked
-for overflow, and `threads` must not exceed 1024.
-
-Historical scripts that supplied a linear `L` and expected `N=L^2` can use the
-clearly named compatibility executable:
-
-```bash
-./build/main_1d_ising_legacy_l_squared run_number L blocks threads nSteps
-```
-
-For example, canonical `N=8` means an 8-spin ring, while compatibility `L=8`
-means the inherited 64-spin ring. Neither executable represents a 2D lattice.
-
-Both executables create `datasets/test` recursively and stop before simulation
-if any output cannot be opened. Their RNG, resampling parent law, strict cooling
-update, output schema, and checkpoint implementation are otherwise shared.
-
-### Automatic execution routes
-
-The [execution selector](src/ising1d_simulation.cu) uses the number of
-consecutive seeds. Ring length N, replica count R, sweep count and GPU cache
-size do not change this choice.
-
-| Request | Startup `execution` | Startup `reason` |
-|---|---|---|
-| One seed (default) | `serial` | `single-run` |
-| `--runs 2` or more | `serial-package` | `shared-cuda-context` |
-
-For example, `./build/main_1d_ising 173 8 1 128 1 none --runs 8` runs seeds
-173 through 180 in one process. It pays CUDA startup once. Each walk gets
-its own RNG state, population and output. Both `--execution auto` (default)
-and `--execution serial` run one walk at a time, so the log shows `width=1`
-even for eight seeds.
-
-Packages preflight fresh output names. Checkpoint packages resume each seed
-independently. A fresh checkpoint run refuses to overwrite output files when
-no valid checkpoint exists. Use `--help` for the complete syntax.
-
-### Seed and cooling rules
-
-Parent selection uses an explicit PCG32 state seeded from `run_number`. Parents
-are still drawn uniformly with replacement from the surviving replicas. This
-replaces implementation-defined libc `rand()`, so runs compiled after this
-change intentionally start a new seeded trajectory version; the full PCG state
-is available for exact checkpoint continuation.
-
-Cooling begins at the outside-spectrum ceiling `U=N+2`, so strict `E_new<U`
-updates do not discard the positive-energy part of either the odd- or even-ring
-DOS before the first measured shell. A completed or fully culled walk writes
-exactly one final `culling_factor=1` row and terminates immediately.
-
-## Output format version 3
-
-Each run owns exactly three tab-separated files. This intentionally replaces
-the historical six split tables plus `time.txt`; no silent reader compatibility
-is claimed.
-
-- `_main.txt` starts with `E`, `culling_factor`, and
-  `replica_family_avg_sq`, then records exact `nCull`, full-precision culling,
-  status, `nSteps`, shell equilibration seconds, and compact post-resampling
-  genealogy. Rectangular GPU metadata appears on the first data row only; later
-  rows contain `NA` in those columns.
-- `_agg_stats.txt` records the exact zero-based shell index, selected population,
-  accepted-flip sum/mean/rate, `M`, `|M|`, and `M^2` sums and means, and family
-  diagnostics calculated from the pre-resampling family snapshot.
-- `_detailed_stats.txt` records shell, energy, replica, pre-resampling family,
-  flips, `M`, `|M|`, `M^2`, the total matching population, detailed cap, and
-  literal sampling policy. Its deterministic `first_matching_replica_indices`
-  policy scans replica indices in ascending order and stops after the requested
-  number of members of the selected energy shell.
-
-Set `MCPA_DETAILED_CAP` to choose the maximum matching rows per shell: the
-default is `100`, `0` writes only the header, and `-1` includes all matches.
-Other negative values and
-malformed integers fail before output creation. The cap is part of checkpoint
-identity and cannot change during a resumed run.
-
-## Checkpoint/restart
-
-Checkpointing is opt-in and uses a deterministic copied-shell interval:
-
-```bash
-./build/main_1d_ising run_number N blocks threads nSteps checkpoint_dir interval
-./build/main_1d_ising_legacy_l_squared run_number L blocks threads nSteps checkpoint_dir interval
-```
-
-Passing `none` in place of `checkpoint_dir` keeps checkpointing disabled. The
-default interval is one copied shell when a directory is supplied without the
-final argument. A snapshot is written only after `updateReplicas` has completed,
-at the population boundary entering the next cooling shell.
-
-Format version `MCPA1DI1/3` stores one bit per validated `{-1,+1}` spin, exact
-integer energies, family labels and energy order, the current `U`, completed
-shell count, detailed cap, offsets for exactly three live output files, the entire opaque
-Philox byte array, and both 64-bit PCG32 state words. CRC32 covers the header and full
-payload. Each save is synced through `.tmp`, then rotates `.bin` to
-`.prev.bin`; loading tries current, previous, then a complete temporary file.
-An invalid checkpoint set fails fast. After clean completion, a `.done` marker
-makes later invocations exit successfully without opening, changing, or
-restarting the completed output files.
-
-`./test.sh checkpoint` runs the CPU round-trip, CRC corruption, generation
-rotation, temporary-file recovery and done-marker contracts plus a direct CUDA
-continuation test. With an accessible GPU it also kills a real simulator after
-a committed checkpoint, rejects a changed detailed cap without touching outputs,
-and resumes it. Aggregate and detailed files and every deterministic main-table
-field must match the uninterrupted run. `equilibrate_seconds` and one-time GPU
-free-memory observations are intentionally not byte-stable across processes.
-The test also proves completed reruns are no-ops and invalid current, previous,
-and temporary generations preserve all three outputs.
+`test.sh` runs each selected contract separately and emits its verdict. Interactive terminals show `PASSED` in green, `FAILED` in red, and `SKIPPED` in yellow. Set `MCPA_COLOR=always` or `MCPA_COLOR=never` to override color detection. Captured diagnostics are printed after a failure.
