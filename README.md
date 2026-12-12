@@ -1,6 +1,8 @@
 # Monte-Carlo Population Annealing
 A PhD work with Lev Shur, Natan Rose and John Machta.
 
+[Which optimization will my run use?](#deterministic-replica-copy-route)
+
 ## 2DPotts_v3 structure
 
 - `lib/mem_estimate.{h,cpp}` — shared setup-memory estimator for all model branches.
@@ -148,11 +150,20 @@ times.
 
 ## Deterministic replica-copy route
 
-Potts replica copying supports a coalesced CUDA path. One warp copies a
-replica's contiguous spin bytes. The auto policy selects it when `R >= 128`
-and `N >= 32`, and keeps the original path for smaller jobs. This affects
-only the physical copy after resampling. The source replicas are survivors
-with identity mappings, and unchanged destinations are skipped.
+After resampling, a warp can copy one replica’s contiguous spin bytes
+together. The [automatic selector](lib/potts_lib.cu) uses the following
+map for valid square lattices, where R = blocks × threads and N = L².
+
+| Lattice side L | R < 128 | R ≥ 128 |
+|---|---|---|
+| 2–5 (N < 32) | reference | reference |
+| 6 or larger (N ≥ 32) | reference | **coalesced** |
+
+At L = 100 and R = 131,072, expect
+`replica_copy=coalesced requested=auto reason=large-population`.
+Changing `nSteps`, q or GPU cache size does not move the boundary.
+Only the physical copy changes. The selected parents and spin updates stay
+the same, and unchanged destinations are skipped.
 
 Every run reports the policy, requested mode, selected route, and reason.
 Append `--copy reference` or `--copy coalesced` to override auto. The
