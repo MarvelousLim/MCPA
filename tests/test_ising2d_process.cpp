@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 const std::string& ising_process_binary();
@@ -359,5 +360,73 @@ ISING_TEST_CASE("Seed package matches independent runs and rejects overflow") {
         ++matched;
     }
     ISING_REQUIRE(matched == 6);
+    std::filesystem::remove_all(root);
+}
+
+ISING_TEST_CASE("Concurrent walks reproduce serial seed packages") {
+    char tmp[] = "/tmp/mcpa-concurrent-walks-XXXXXX";
+    ISING_REQUIRE(mkdtemp(tmp) != nullptr);
+    const std::filesystem::path root(tmp);
+    const std::string binary = ising_process_binary();
+    auto invoke = [&](const std::string& label, const std::string& arguments) {
+        const auto output_root = root / label;
+        const auto log = root / (label + ".log");
+        const std::string command
+            = "MCPA_DETERMINISTIC_TIMINGS=1 MCPA_DETERMINISTIC_RUN_METADATA=1 "
+              "MCPA_OUTPUT_ROOT='" + output_root.string() + "' '" + binary + "' "
+              + arguments + " >'" + log.string() + "' 2>&1";
+        const int status = std::system(command.c_str());
+        ISING_REQUIRE(status != -1 && WIFEXITED(status));
+        return std::pair<int, std::string>{WEXITSTATUS(status), log.string()};
+    };
+
+    for (const int heat : {0, 1}) {
+        const std::string shape = "173 8 1 128 1 " + std::to_string(heat);
+        const auto serial = invoke("serial" + std::to_string(heat),
+                                   shape + " --runs 5 --execution serial --kernel reference");
+        const auto concurrent = invoke("concurrent" + std::to_string(heat),
+            shape + " --runs 5 --execution batch:3 --kernel auto");
+        ISING_REQUIRE(serial.first == 0);
+        ISING_REQUIRE(concurrent.first == 0);
+
+        std::ifstream serial_log(serial.second);
+        std::ifstream concurrent_log(concurrent.second);
+        const std::string serial_text((std::istreambuf_iterator<char>(serial_log)), {});
+        const std::string concurrent_text(
+            (std::istreambuf_iterator<char>(concurrent_log)), {});
+        ISING_REQUIRE(serial_text.find("execution=serial") != std::string::npos);
+        ISING_REQUIRE(concurrent_text.find("execution=batch") != std::string::npos);
+
+        const auto serial_dir = root / ("serial" + std::to_string(heat)) / "2DIsing";
+        const auto concurrent_dir = root / ("concurrent" + std::to_string(heat)) / "2DIsing";
+        int files = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(serial_dir)) {
+            ISING_REQUIRE(entry.is_regular_file());
+            const auto counterpart = concurrent_dir / entry.path().filename();
+            ISING_REQUIRE(std::filesystem::is_regular_file(counterpart));
+            ISING_REQUIRE(read_binary(entry.path()) == read_binary(counterpart));
+            ++files;
+        }
+        ISING_REQUIRE(files == 15);
+        int concurrent_files = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(concurrent_dir))
+            if (entry.is_regular_file()) ++concurrent_files;
+        ISING_REQUIRE(concurrent_files == files);
+    }
+
+    auto rejected_before_output = [&](const std::string& label,
+                                      const std::string& arguments) {
+        const auto result = invoke(label, arguments);
+        ISING_REQUIRE(result.first != 0);
+        ISING_REQUIRE(!std::filesystem::exists(root / label));
+    };
+    rejected_before_output("conflict-kernel",
+        "173 8 1 128 1 0 --runs 5 --execution batch:3 --kernel packed");
+    rejected_before_output("conflict-checkpoint",
+        "173 8 1 128 1 0 '" + (root / "checkpoint").string()
+        + "' --runs 5 --execution batch:3");
+    rejected_before_output("invalid-execution",
+        "173 8 1 128 1 0 --runs 5 --execution batch:0");
+
     std::filesystem::remove_all(root);
 }

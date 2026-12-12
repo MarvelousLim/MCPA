@@ -97,11 +97,19 @@ __global__ void compute_magnetizations_kernel(DevicePopulationView population,
     if (lane == 0) output[row] = sum;
 }
 
+template<bool independent_walks>
 __global__ void equilibrate_kernel(DeviceEngineView device, EngineShape shape,
                                    int attempts, Energy boundary,
-                                   WalkDirection direction) {
+                                   WalkDirection direction,
+                                   int replicas_per_walk,
+                                   const Energy* boundaries) {
     const int replica = blockIdx.x * blockDim.x + threadIdx.x;
     if (replica >= shape.replicas) return;
+
+    if constexpr (independent_walks) {
+        boundary = boundaries[replica / replicas_per_walk];
+        if (boundary == INT64_MAX) return;
+    }
 
     PhiloxState state = device.philox[replica];
     Spin* spins = device.population.spins
@@ -252,8 +260,29 @@ cudaError_t equilibrate(DeviceEngineView device, EngineShape shape, int sweeps,
             && shape.site_count > std::numeric_limits<int>::max() / sweeps))
         return cudaErrorInvalidValue;
     const int attempts = shape.site_count * sweeps;
-    equilibrate_kernel<<<block_count(shape.replicas), threads_per_block, 0,
-                         stream>>>(device, shape, attempts, boundary, direction);
+    equilibrate_kernel<false><<<block_count(shape.replicas), threads_per_block, 0,
+                                stream>>>(device, shape, attempts, boundary,
+                                          direction, shape.replicas, nullptr);
+    return cudaPeekAtLastError();
+}
+
+cudaError_t equilibrate_walks(DeviceEngineView device, EngineShape total,
+                              int sweeps, int replicas_per_walk,
+                              const Energy* device_boundaries,
+                              WalkDirection direction,
+                              cudaStream_t stream) noexcept {
+    if (!valid_shape(total) || !valid_population(device.population)
+        || device.philox == nullptr || device_boundaries == nullptr
+        || sweeps < 0 || replicas_per_walk <= 0
+        || total.replicas % replicas_per_walk != 0
+        || (sweeps != 0
+            && total.site_count > std::numeric_limits<int>::max() / sweeps))
+        return cudaErrorInvalidValue;
+    const int attempts = total.site_count * sweeps;
+    equilibrate_kernel<true><<<block_count(total.replicas), threads_per_block,
+                               0, stream>>>(device, total, attempts, 0,
+                                            direction, replicas_per_walk,
+                                            device_boundaries);
     return cudaPeekAtLastError();
 }
 

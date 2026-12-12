@@ -65,3 +65,40 @@ python3 benchmarks/small/profile_walk.py build/main_2d_ising > build/small-after
 python3 -B benchmarks/small/packages.py build/main_2d_ising > build/small-packages.csv
 python3 benchmarks/small/summary.py build
 ```
+
+## Concurrent walks
+
+The next comparison uses the same eight seeds in **one process** for
+both routes. The baseline uses `--execution serial`, including the startup
+savings measured above. Three pairs per configuration were timed with
+order reversed in the middle pair. Results below use the ratio of median
+wall times. There were no trials in either route. All output digests
+matched across [the 30 packages](concurrent.csv). The hardware and run
+settings are the same as above.
+
+| L | R | Sweeps | Request | Group widths | Serial s | Concurrent s | Gain |
+|---:|---:|---:|---|---|---:|---:|---:|
+| 8 | 128 | 1 | auto | 8 | 0.456 | 0.299 | 1.52× |
+| 16 | 128 | 1 | auto | 8 | 0.801 | 0.433 | 1.85× |
+| 16 | 128 | 10 | auto | 8 | 1.549 | 0.502 | 3.09× |
+| 16 | 512 | 1 | auto | 6 + 2 | 0.922 | 0.557 | 1.66× |
+| 16 | 4096 | 10 | batch | 8 | 2.309 | 2.097 | 1.10× |
+
+The R=4096 row is a forced comparison outside the automatic policy.
+These local measurements do not establish an optimal threshold for
+all devices. The original `packages.py` benchmark measured serial packages
+at a6c43a5. Use that version to reproduce the earlier startup comparison.
+
+```bash
+python3 benchmarks/small/concurrent_summary.py
+python3 -B benchmarks/small/concurrent.py build/main_2d_ising > build/concurrent.csv
+python3 benchmarks/small/concurrent_summary.py build/concurrent.csv
+python3 benchmarks/small/replay.py /path/to/a6c43a5/main_2d_ising build/main_2d_ising
+```
+
+The executable replay compared a6c43a5 with the concurrent implementation
+using deterministic timing and GPU metadata and a detailed cap of seven.
+All 99 files for 33 walks matched byte for byte. The cases include odd
+lattices, an uneven final group, serial and automatic schedules, and two
+full L=100 heating walks with R=128, one sweep and forced packed:31.
+This last case tests compatibility, not large-population performance.

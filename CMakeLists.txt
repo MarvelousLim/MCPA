@@ -50,6 +50,7 @@ if(BUILD_TESTING AND MCPA_BUILD_TESTS)
     target_compile_options(mcpa_ising2d_cpu_tests PRIVATE -Wall -Wextra -Wpedantic)
 
     set(MCPA_ISING2D_CPU_CASES
+        "Walk scheduling is deterministic and bounded"
         "Exact L=3 DOS matches all 512 states"
         "Constructed L=3 and L=4 states have exact observables"
         "Local flip delta matches full energy recomputation"
@@ -113,6 +114,7 @@ if(BUILD_TESTING AND MCPA_BUILD_TESTS)
         "CUDA packed equilibration supports N=10000"
         "CUDA equilibration plan rejects invalid mode strings"
         "CUDA automatic plan uses cache without trials"
+        "CUDA independent walks preserve Philox and stopped replicas"
         "CUDA automatic selector gates packing by original population size"
         "CUDA explicit benchmark uses disposable replicas"
     )
@@ -143,6 +145,7 @@ if(BUILD_TESTING AND MCPA_BUILD_TESTS)
     add_dependencies(mcpa_ising2d_process_tests main_2d_ising)
 
     set(MCPA_ISING2D_PROCESS_CASES
+        "Concurrent walks reproduce serial seed packages"
         "Seed package matches independent runs and rejects overflow"
         "Bounded L=3 cooling process writes one complete terminal dataset"
         "Bounded L=3 heating process writes one complete terminal dataset"

@@ -38,7 +38,7 @@ def launch(binary, case, count=1, batch=False):
         for seed in range(173, 174 if batch else 173 + count):
             cmd = [binary, str(seed), str(L), str(R // 128), "128", str(n), "0"]
             if batch:
-                cmd.extend(["--runs", str(count)])
+                cmd.extend(["--runs", str(count), "--execution", "serial"])
             logs.extend(subprocess.check_output(cmd, env=env, text=True, timeout=300).splitlines())
         wall = time.perf_counter() - start
         checks, data = zip(*(digest(root, s, L) for s in range(173, 173 + count)))

@@ -1,3 +1,4 @@
+#include "mcpa/ising2d_execution.hpp"
 #include "test_harness.hpp"
 
 #include "mcpa/ising2d_model.hpp"
@@ -188,4 +189,25 @@ ISING_TEST_CASE("Spin domain and lattice size are enforced") {
     invalid[4] = Spin{0};
     ISING_REQUIRE_THROWS(std::invalid_argument, (void)model.energy(invalid));
     ISING_REQUIRE_THROWS(std::invalid_argument, (void)model.flip_delta(invalid, 4));
+}
+
+ISING_TEST_CASE("Walk scheduling is deterministic and bounded") {
+    using mcpa::ising2d::plan_execution;
+    constexpr int cache = 32 * 1024 * 1024;
+    auto schedule = [](const std::string& mode, int R, int n) {
+        return plan_execution(mode, "auto", 8, false, R, 256, n, 24, cache);
+    };
+    ISING_REQUIRE(schedule("auto", 128, 10).width == 8);
+    ISING_REQUIRE(schedule("auto", 512, 1).width == 6);
+    ISING_REQUIRE(schedule("auto", 513, 1).width == 1);
+    ISING_REQUIRE(schedule("auto", 512, 8).width == 1);
+    ISING_REQUIRE(schedule("serial", 128, 1).width == 1);
+    ISING_REQUIRE(schedule("batch:3", 4096, 10).width == 3);
+    ISING_REQUIRE(plan_execution("auto", "auto", 8, true, 128, 256, 1, 24, cache).width == 1);
+    ISING_REQUIRE(plan_execution("auto", "packed", 8, false, 128, 256, 1, 24, cache).width == 1);
+    ISING_REQUIRE(plan_execution("auto", "auto", 8, false, 128, 256, 1, 24, 0).width == 1);
+    ISING_REQUIRE(plan_execution("auto", "auto", 8, false, 128, 256, 1, 24, 131072).width == 2);
+    ISING_REQUIRE_THROWS(std::invalid_argument, schedule("batch", 131072, 10));
+    for (const auto* mode : {"", "batch:", "batch:1", "batch:33", "batch:2x"})
+        ISING_REQUIRE_THROWS(std::invalid_argument, schedule(mode, 128, 1));
 }

@@ -1,4 +1,5 @@
 #include "mcpa/ising2d_cuda.hpp"
+#include "mcpa/ising2d_execution.hpp"
 #include "mcpa/ising2d_tuning.hpp"
 #include "mcpa/ising2d_checkpoint.hpp"
 #include "mcpa/ising2d_model.hpp"
@@ -275,8 +276,8 @@ struct ShellStatistics {
 };
 
 ShellStatistics calculate_shell_statistics(
-    const std::vector<Energy>& magnetizations, const std::vector<Energy>& energies,
-    const std::vector<FlipCount>& flips, const std::vector<FamilyId>& families,
+    const Energy* magnetizations, const Energy* energies,
+    const FlipCount* flips, const std::vector<FamilyId>& families,
     EngineShape shape, Energy shell) {
     ShellStatistics result;
     std::vector<int> family_histogram(static_cast<std::size_t>(shape.replicas), 0);
@@ -312,9 +313,9 @@ ShellStatistics calculate_shell_statistics(
 void write_shell(OutputFiles& files, const ResampleResult& resample,
                  const FamilyMetrics& population_families,
                  const ShellStatistics& shell,
-                 const std::vector<Energy>& magnetizations,
-                 const std::vector<Energy>& energies,
-                 const std::vector<FlipCount>& flips,
+                 const Energy* magnetizations,
+                 const Energy* energies,
+                 const FlipCount* flips,
                  const std::vector<FamilyId>& measured_families,
                  EngineShape shape, int sweeps, int detailed_cap,
                  double equilibrate_seconds, double copy_d2h_seconds,
@@ -382,8 +383,20 @@ void write_shell(OutputFiles& files, const ResampleResult& resample,
     files.detailed.flush();
 }
 
-int run_one(int argc, char* argv[], std::uint64_t seed,
-            const std::string& kernel_mode, int runs, int index) {
+struct Walk {
+    OutputFiles files;
+    ResamplingRngState rng{};
+    ResampleResult result{};
+    ShellStatistics shell{};
+    FamilyMetrics population{};
+    std::vector<FamilyId> families, measured;
+    std::vector<ReplicaIndex> order;
+    double resample_seconds = 0;
+};
+
+// Return the number of consecutive seeds consumed by this group.
+int run_group(int argc, char* argv[], std::uint64_t seed, const std::string& kernel_mode,
+              const std::string& execution, int runs, int index) {
     const int L = parse_positive_int(argv[2], "L");
     const int blocks = parse_positive_int(argv[3], "blocks");
     const int threads = parse_positive_int(argv[4], "threads");
@@ -428,6 +441,10 @@ int run_one(int argc, char* argv[], std::uint64_t seed,
             "checkpoint_every_shells requires an enabled checkpoint directory");
     const int checkpoint_every = argc == 9
         ? parse_positive_int(argv[8], "checkpoint_every_shells") : 1;
+    // Reject incompatible overrides before touching checkpoints or output.
+    if (execution != "auto" && execution != "serial")
+        (void)plan_execution(execution, kernel_mode, runs, checkpoint_enabled,
+                             replicas, shape.site_count, sweeps, 0, 0);
     const CheckpointIdentity checkpoint_identity{
         L, shape.site_count, shape.replicas, sweeps, seed, direction,
         detailed_cap, sizeof(PhiloxState)};
@@ -437,7 +454,7 @@ int run_one(int argc, char* argv[], std::uint64_t seed,
         checkpoint_files = make_checkpoint_files(argv[7], basename);
         if (checkpoint_is_done(checkpoint_files, checkpoint_identity)) {
             std::cout << "checkpoint done marker found; completed run is a no-op\n";
-            return 0;
+            return 1;
         }
         restored = load_checkpoint(checkpoint_files, checkpoint_identity);
         if (restored.had_candidates && !restored.found)
@@ -471,6 +488,10 @@ int run_one(int argc, char* argv[], std::uint64_t seed,
     if (blocks > properties.maxGridSize[0])
         throw std::invalid_argument("blocks exceeds the active GPU grid limit");
 
+    const auto schedule = plan_execution(execution, kernel_mode, runs, checkpoint_enabled,
+        replicas, shape.site_count, sweeps, properties.multiProcessorCount, properties.l2CacheSize);
+    const int width = std::min(schedule.width, runs - index);
+    const auto total = make_engine_shape(L, replicas * width);
     const std::array<std::uint64_t, 3>* resume_offsets
         = restored.found ? &restored.state.output_offsets : nullptr;
     const auto run_output_paths = output_paths(output_directory, basename);
@@ -484,33 +505,36 @@ int run_one(int argc, char* argv[], std::uint64_t seed,
     RunGpuMetadata gpu_metadata = collect_gpu_metadata_before_setup(properties);
     const double startup = seconds_since(setup_start);
     const auto allocation_start = Clock::now();
-    DeviceRun device(shape);
+    DeviceRun device(total);
     collect_gpu_metadata_after_setup(gpu_metadata);
     if (std::getenv("MCPA_DETERMINISTIC_RUN_METADATA") != nullptr) {
         gpu_metadata = RunGpuMetadata{"TEST_GPU", "0.0", 0, 0, 0, 0, 0};
     }
     bool gpu_metadata_pending = !restored.found;
 
-    std::vector<Energy> magnetizations(shape.replicas);
-    std::vector<Energy> energies(shape.replicas);
-    std::vector<FlipCount> flips(shape.replicas);
-    std::vector<ReplicaIndex> order(shape.replicas);
-    std::vector<ReplicaIndex> parents(shape.replicas);
-    std::vector<FamilyId> families(shape.replicas);
-    std::vector<FamilyId> measured_families(shape.replicas);
+    std::vector<Energy> magnetizations(total.replicas), energies(total.replicas);
+    std::vector<FlipCount> flips(total.replicas);
+    std::vector<ReplicaIndex> parents(total.replicas);
+    const SquareTorus model(L);
+    std::vector<Energy> boundaries(width, model.outside_spectrum_sentinel(direction));
+    std::vector<Walk> walks(width);
+    for (int w = 0; w < width; ++w) {
+        auto& walk = walks[w];
+        walk.order.resize(replicas);
+        walk.families.resize(replicas);
+        walk.measured.resize(replicas);
+        walk.rng = seed_resampling_rng(seed + w);
+    }
     const double allocation = seconds_since(allocation_start);
     const auto init_start = Clock::now();
-    const SquareTorus model(L);
-    Energy boundary = model.outside_spectrum_sentinel(direction);
     std::uint64_t completed_shells = 0;
-    ResamplingRngState resampling_rng = seed_resampling_rng(seed);
     if (restored.found) {
         energies = std::move(restored.state.energies);
-        families = std::move(restored.state.families);
-        order = std::move(restored.state.order);
-        boundary = restored.state.boundary;
+        walks[0].families = std::move(restored.state.families);
+        walks[0].order = std::move(restored.state.order);
+        boundaries[0] = restored.state.boundary;
         completed_shells = restored.state.completed_shells;
-        resampling_rng = restored.state.resampling_rng;
+        walks[0].rng = restored.state.resampling_rng;
         require_cuda(cudaMemcpy(device.engine.population.spins, restored.state.spins.data(),
                                 spin_bytes(shape), cudaMemcpyHostToDevice),
                      "restore checkpoint spins");
@@ -522,11 +546,13 @@ int run_one(int argc, char* argv[], std::uint64_t seed,
                                 philox_bytes(shape), cudaMemcpyHostToDevice),
                      "restore checkpoint Philox states");
     } else {
-        for (int replica = 0; replica < shape.replicas; ++replica)
-            families[replica] = replica;
-        require_cuda(initialize_philox(device.engine.philox, shape, seed),
-                     "launch Philox initialization");
-        require_cuda(initialize_population(device.engine, shape),
+        for (int w = 0; w < width; ++w) {
+            for (int r = 0; r < replicas; ++r) walks[w].families[r] = r;
+            // Each seed starts its Philox sequence numbers at zero.
+            require_cuda(initialize_philox(device.engine.philox + w * replicas, shape, seed + w),
+                         "launch Philox initialization");
+        }
+        require_cuda(initialize_population(device.engine, total),
                      "launch population initialization");
     }
     require_cuda(cudaDeviceSynchronize(), "initialize or restore population");
@@ -534,20 +560,28 @@ int run_one(int argc, char* argv[], std::uint64_t seed,
     const double initialization = seconds_since(init_start);
     double statistics = 0, output = 0;
     const auto tuning_start = Clock::now();
-    const EquilibrationPlan plan(device.engine, shape, sweeps, boundary, direction, kernel_mode);
-    std::cout << "Ising kernel=" << (plan.group_size() ? "packed" : "reference")
-              << " group=" << plan.group_size() << " reason=" << plan.reason()
-              << " policy=v1 requested=" << kernel_mode
-              << " model=ising2d L=" << L << " R=" << replicas
-              << " nSteps=" << sweeps << " attempts_per_replica=" << shape.site_count * sweeps
-              << " spin_bytes=" << spin_bytes(shape)
-              << " gpu=" << properties.name << " L2_bytes=" << properties.l2CacheSize
-              << " trial_replicas=" << plan.trial_replicas()
-              << " trial_sweeps=" << plan.trial_sweeps()
-              << " selection_seconds=" << seconds_since(tuning_start) << std::endl;
-
-    // Finish selection before opening or truncating any output.
-    OutputFiles files = open_outputs(output_directory, basename, resume_offsets);
+    const EquilibrationPlan plan(device.engine, shape, sweeps, boundaries[0], direction,
+                                 width > 1 ? "reference" : kernel_mode);
+    const double selection = seconds_since(tuning_start);
+    for (int w = 0; w < width; ++w) {
+        std::cout << "Ising kernel=" << (plan.group_size() ? "packed" : "reference")
+                  << " group=" << plan.group_size()
+                  << " reason=" << (width > 1 ? "batch-byte" : plan.reason())
+                  << " policy=v1 requested=" << kernel_mode
+                  << " execution=" << (width > 1 ? "batch" : "serial")
+                  << " execution_requested=" << execution << " width=" << width
+                  << " execution_reason=" << (width == 1 && schedule.width > 1 ? "tail" : schedule.reason)
+                  << " seed=" << seed + w << " model=ising2d L=" << L << " R=" << replicas
+                  << " nSteps=" << sweeps << " attempts_per_replica=" << shape.site_count * sweeps
+                  << " spin_bytes=" << spin_bytes(shape)
+                  << " gpu=" << properties.name << " L2_bytes=" << properties.l2CacheSize
+                  << " SMs=" << properties.multiProcessorCount
+                  << " trial_replicas=" << plan.trial_replicas()
+                  << " trial_sweeps=" << plan.trial_sweeps()
+                  << " selection_seconds=" << selection << std::endl;
+        walks[w].files = open_outputs(output_directory, prefix + std::to_string(seed + w),
+                                      resume_offsets);
+    }
 
     const std::int64_t maximum_shells
         = model.maximum_energy() - model.minimum_energy() + 2;
@@ -559,14 +593,26 @@ int run_one(int argc, char* argv[], std::uint64_t seed,
         checkpoint_pause_ms = parse_nonnegative_int(
             pause, "MCPA_TEST_PAUSE_AFTER_CHECKPOINT_MS");
 
-    while (true) {
+    constexpr Energy finished = std::numeric_limits<Energy>::max();
+    int active = width;
+    while (active) {
         if (++shell_count > static_cast<std::uint64_t>(maximum_shells))
             throw std::runtime_error("strict boundary failed to progress");
         const auto shell_start = Clock::now();
 
         const auto equilibrate_start = Clock::now();
-        require_cuda(plan.run(device.engine, boundary),
-                     "launch equilibrate");
+        if (width == 1) {
+            require_cuda(plan.run(device.engine, boundaries[0]), "launch equilibrate");
+        } else {
+            // The energy scratch is reused in stream order by equilibration,
+            // magnetization and finally the gather/commit pair.
+            require_cuda(cudaMemcpy(device.workspace.energies, boundaries.data(),
+                                    width * sizeof(Energy), cudaMemcpyHostToDevice),
+                         "upload walk boundaries");
+            require_cuda(equilibrate_walks(device.engine, total, sweeps, replicas,
+                                           device.workspace.energies, direction),
+                         "launch independent walks");
+        }
         require_cuda(cudaDeviceSynchronize(), "equilibrate");
         double equilibrate_seconds = seconds_since(equilibrate_start);
 
@@ -574,46 +620,52 @@ int run_one(int argc, char* argv[], std::uint64_t seed,
         // The gather scratch is idle until resampling. Read these exact
         // integer sums before the next gather can overwrite them.
         require_cuda(compute_magnetizations(device.engine.population,
-                                             device.workspace.energies, shape),
+                                             device.workspace.energies, total),
                      "measure magnetizations");
         require_cuda(cudaMemcpy(magnetizations.data(), device.workspace.energies,
-                                energy_bytes(shape), cudaMemcpyDeviceToHost),
+                                energy_bytes(total), cudaMemcpyDeviceToHost),
                      "copy magnetizations to host");
         require_cuda(cudaMemcpy(energies.data(), device.engine.population.energies,
-                                energy_bytes(shape), cudaMemcpyDeviceToHost),
+                                energy_bytes(total), cudaMemcpyDeviceToHost),
                      "copy energies to host");
         require_cuda(cudaMemcpy(flips.data(), device.engine.population.flip_counts,
-                                flip_count_bytes(shape), cudaMemcpyDeviceToHost),
+                                flip_count_bytes(total), cudaMemcpyDeviceToHost),
                      "copy flip counts to host");
         double copy_d2h_seconds = seconds_since(copy_start);
-        measured_families = families;
-
-        const auto resample_start = Clock::now();
-        const ResampleResult result = resample_strict(
-            HostResamplingView{energies.data(), order.data(), parents.data(),
-                               families.data(), shape.replicas},
-            boundary, direction, resampling_rng);
-        double resample_seconds = seconds_since(resample_start);
-        if (result.status == ResampleStatus::no_next_shell)
-            throw std::runtime_error("no next strict shell before a terminal full cull");
-
-        const auto statistics_start = profile ? Clock::now() : Clock::time_point{};
-        const ShellStatistics shell = calculate_shell_statistics(
-            magnetizations, energies, flips, measured_families, shape, result.boundary);
-        const FamilyMetrics population_families
-            = calculate_family_metrics(families.data(), shape.replicas);
-
-        if (profile) statistics += seconds_since(statistics_start);
+        for (int w = 0; w < width; ++w) {
+            if (boundaries[w] == finished) continue;
+            auto& walk = walks[w];
+            const int base = w * replicas;
+            walk.measured = walk.families;
+            const auto resample_start = Clock::now();
+            walk.result = resample_strict(
+                {energies.data() + base, walk.order.data(), parents.data() + base,
+                 walk.families.data(), replicas}, boundaries[w], direction, walk.rng);
+            if (walk.result.status == ResampleStatus::no_next_shell)
+                throw std::runtime_error("no next strict shell before a terminal full cull");
+            if (walk.result.status == ResampleStatus::terminal_full_cull) --active;
+            // Only the GPU copy uses absolute indices. Terminal walks keep
+            // identity parents so subsequent iterations leave them untouched.
+            if (base != 0)
+                for (int r = 0; r < replicas; ++r) parents[base + r] += base;
+            walk.resample_seconds = seconds_since(resample_start);
+            const auto statistics_start = profile ? Clock::now() : Clock::time_point{};
+            walk.shell = calculate_shell_statistics(magnetizations.data() + base,
+                energies.data() + base, flips.data() + base, walk.measured, shape,
+                walk.result.boundary);
+            walk.population = calculate_family_metrics(walk.families.data(), replicas);
+            if (profile) statistics += seconds_since(statistics_start);
+        }
         double replica_copy_seconds = 0.0;
-        if (result.status == ResampleStatus::ok) {
+        if (active) {
             const auto replica_copy_start = Clock::now();
             require_cuda(cudaMemcpy(device.parents, parents.data(),
-                                    static_cast<std::size_t>(shape.replicas)
+                                    static_cast<std::size_t>(total.replicas)
                                         * sizeof(ReplicaIndex),
                                     cudaMemcpyHostToDevice),
                          "copy parent indices to GPU");
             require_cuda(copy_replicas(device.engine.population, device.parents,
-                                       device.workspace, shape),
+                                       device.workspace, total),
                          "launch replica copy");
             require_cuda(cudaDeviceSynchronize(), "copy replicas");
             replica_copy_seconds = seconds_since(replica_copy_start);
@@ -623,86 +675,106 @@ int run_one(int argc, char* argv[], std::uint64_t seed,
         if (deterministic_timings) {
             equilibrate_seconds = 0.0;
             copy_d2h_seconds = 0.0;
-            resample_seconds = 0.0;
             replica_copy_seconds = 0.0;
             shell_seconds = 0.0;
         }
-        const auto output_start = profile ? Clock::now() : Clock::time_point{};
-        write_shell(files, result, population_families, shell, magnetizations, energies,
-                    flips, measured_families, shape, sweeps, detailed_cap,
-                    equilibrate_seconds, copy_d2h_seconds, resample_seconds,
-                    replica_copy_seconds, shell_seconds,
-                    gpu_metadata_pending ? &gpu_metadata : nullptr);
-        gpu_metadata_pending = false;
-        std::cout << "shell=" << result.boundary
-                  << " nCull=" << result.culled
-                  << " X=" << std::setprecision(17) << result.culling_fraction
-                  << " status=" << resample_status_name(result.status) << '\n';
-        if (profile) output += seconds_since(output_start);
-        boundary = result.boundary;
-        completed_shells = shell_count;
-        if (result.status == ResampleStatus::terminal_full_cull) {
-            if (checkpoint_enabled) {
-                sync_outputs(files, run_output_paths);
-                mark_checkpoint_done(checkpoint_files, checkpoint_identity);
+        for (int w = 0; w < width; ++w) {
+            if (boundaries[w] == finished) continue;
+            auto& walk = walks[w];
+            const auto& result = walk.result;
+            const int base = w * replicas;
+            const auto output_start = profile ? Clock::now() : Clock::time_point{};
+            write_shell(walk.files, result, walk.population, walk.shell,
+                        magnetizations.data() + base, energies.data() + base,
+                        flips.data() + base, walk.measured, shape, sweeps, detailed_cap,
+                        equilibrate_seconds, copy_d2h_seconds,
+                        deterministic_timings ? 0.0 : walk.resample_seconds,
+                        replica_copy_seconds, shell_seconds,
+                        gpu_metadata_pending ? &gpu_metadata : nullptr);
+            if (width > 1) std::cout << "seed=" << seed + w << ' ';
+            std::cout << "shell=" << result.boundary
+                      << " nCull=" << result.culled
+                      << " X=" << std::setprecision(17) << result.culling_fraction
+                      << " status=" << resample_status_name(result.status) << '\n';
+            if (profile) output += seconds_since(output_start);
+            boundaries[w] = result.boundary;
+            completed_shells = shell_count;
+            if (result.status == ResampleStatus::terminal_full_cull) {
+                boundaries[w] = finished;
+                if (checkpoint_enabled) {
+                    sync_outputs(walk.files, run_output_paths);
+                    mark_checkpoint_done(checkpoint_files, checkpoint_identity);
+                }
+                continue;
             }
-            break;
-        }
 
-        if (checkpoint_enabled
-            && completed_shells % static_cast<std::uint64_t>(checkpoint_every) == 0) {
-            sync_outputs(files, run_output_paths);
-            CheckpointState checkpoint{};
-            checkpoint.boundary = boundary;
-            checkpoint.completed_shells = completed_shells;
-            checkpoint.output_offsets = output_offsets(files);
-            checkpoint.resampling_rng = resampling_rng;
-            checkpoint.spins.resize(spin_bytes(shape) / sizeof(Spin));
-            checkpoint.energies.resize(energies.size());
-            checkpoint.families = families;
-            checkpoint.order = order;
-            checkpoint.philox.resize(philox_bytes(shape));
-            require_cuda(cudaMemcpy(checkpoint.spins.data(),
-                                    device.engine.population.spins,
-                                    spin_bytes(shape), cudaMemcpyDeviceToHost),
-                         "capture checkpoint spins");
-            require_cuda(cudaMemcpy(checkpoint.energies.data(),
-                                    device.engine.population.energies,
-                                    energy_bytes(shape), cudaMemcpyDeviceToHost),
-                         "capture checkpoint energies");
-            require_cuda(cudaMemcpy(checkpoint.philox.data(), device.engine.philox,
-                                    philox_bytes(shape), cudaMemcpyDeviceToHost),
-                         "capture checkpoint Philox states");
-            save_checkpoint(checkpoint_files, checkpoint_identity, checkpoint);
-            if (checkpoint_pause_ms > 0)
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(checkpoint_pause_ms));
+            if (checkpoint_enabled
+                && completed_shells % static_cast<std::uint64_t>(checkpoint_every) == 0) {
+                sync_outputs(walk.files, run_output_paths);
+                CheckpointState checkpoint{};
+                checkpoint.boundary = result.boundary;
+                checkpoint.completed_shells = completed_shells;
+                checkpoint.output_offsets = output_offsets(walk.files);
+                checkpoint.resampling_rng = walk.rng;
+                checkpoint.spins.resize(spin_bytes(shape) / sizeof(Spin));
+                checkpoint.energies.resize(energies.size());
+                checkpoint.families = walk.families;
+                checkpoint.order = walk.order;
+                checkpoint.philox.resize(philox_bytes(shape));
+                require_cuda(cudaMemcpy(checkpoint.spins.data(),
+                                        device.engine.population.spins,
+                                        spin_bytes(shape), cudaMemcpyDeviceToHost),
+                             "capture checkpoint spins");
+                require_cuda(cudaMemcpy(checkpoint.energies.data(),
+                                        device.engine.population.energies,
+                                        energy_bytes(shape), cudaMemcpyDeviceToHost),
+                             "capture checkpoint energies");
+                require_cuda(cudaMemcpy(checkpoint.philox.data(), device.engine.philox,
+                                        philox_bytes(shape), cudaMemcpyDeviceToHost),
+                             "capture checkpoint Philox states");
+                save_checkpoint(checkpoint_files, checkpoint_identity, checkpoint);
+                if (checkpoint_pause_ms > 0)
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(checkpoint_pause_ms));
+            }
         }
+        gpu_metadata_pending = false;
     }
     if (profile)
         std::cout << "profile_seconds startup=" << startup << " allocation=" << allocation
                   << " initialization=" << initialization << " statistics=" << statistics
                   << " output=" << output << '\n';
-    std::cout << "completed with one terminal full-cull row after "
-              << shell_count << " shells\n";
-    return 0;
+    if (width == 1)
+        std::cout << "completed with one terminal full-cull row after "
+                  << shell_count << " shells\n";
+    else
+        std::cout << "completed " << width << " walks in " << shell_count << " rounds\n";
+    return width;
 }
 
 int run(int argc, char* argv[]) {
     const char* configured = std::getenv("MCPA_KERNEL");
     std::string kernel_mode = configured ? configured : "auto";
+    std::string execution;
     int runs = 1;
     bool kernel_set = false, runs_set = false;
     int positional = 7;
     while (positional < argc && std::string(argv[positional]).find("--") != 0)
         ++positional;
-    if (argc < 7 || positional > 9) {
-        std::cerr << "Usage: " << argv[0]
-                  << " seed L blocks threads nSteps heat"
-                     " [checkpoint_dir|none] [checkpoint_every_shells]"
-                     " [--kernel MODE] [--runs COUNT]\n"
-                     "  heat: 0=cooling, 1=heating\n";
-        return 2;
+    const bool help = argc == 2 && std::string(argv[1]) == "--help";
+    if (help || argc < 7 || positional > 9) {
+        auto& out = help ? std::cout : std::cerr;
+        out << "Usage: " << argv[0]
+            << " seed L blocks threads nSteps heat"
+               " [checkpoint_dir|none] [checkpoint_every_shells]"
+               " [--runs COUNT] [--execution MODE] [--kernel MODE]\n"
+               "  heat           0=cooling, 1=heating\n"
+               "  --runs         consecutive seeds starting at seed (default 1)\n"
+               "  --execution    auto (default), serial, batch, batch:N (2..32)\n"
+               "  --kernel       auto (default), reference, packed, packed:N, benchmark\n"
+               "  Batch requires multiple seeds, no checkpoints and auto or reference kernel.\n"
+               "  Only benchmark runs timing trials. CLI kernel overrides MCPA_KERNEL.\n";
+        return help ? 0 : 2;
     }
     for (int i = positional; i < argc; i += 2) {
         const std::string option = argv[i];
@@ -710,6 +782,9 @@ int run(int argc, char* argv[]) {
         if (option == "--kernel" && !kernel_set) {
             kernel_mode = argv[i + 1];
             kernel_set = true;
+        } else if (option == "--execution" && execution.empty()) {
+            execution = argv[i + 1];
+            if (execution.empty()) throw std::invalid_argument("empty execution mode");
         } else if (option == "--runs" && !runs_set) {
             runs = parse_positive_int(argv[i + 1], "runs");
             runs_set = true;
@@ -720,12 +795,9 @@ int run(int argc, char* argv[]) {
     const auto first = parse_u64(argv[1], "seed");
     if (first > std::numeric_limits<std::uint64_t>::max() - (runs - 1))
         throw std::overflow_error("seed range exceeds UINT64_MAX");
-    for (int i = 0; i < runs; ++i) {
-        if (runs > 1)
-            std::cout << "run=" << i + 1 << "/" << runs << " seed=" << first + i << '\n';
-        const int status = run_one(positional, argv, first + i, kernel_mode, runs, i);
-        if (status != 0) return status;
-    }
+    if (execution.empty()) execution = "auto";
+    for (int i = 0; i < runs; )
+        i += run_group(positional, argv, first + i, kernel_mode, execution, runs, i);
     return 0;
 }
 

@@ -80,6 +80,14 @@ struct EngineShape {
     DeviceEngineView device, EngineShape shape, int sweeps, Energy boundary,
     WalkDirection direction, cudaStream_t stream = nullptr) noexcept;
 
+// Advances equally sized independent walks in one launch. Replica rows are
+// laid out walk-major. A boundary of INT64_MAX marks a finished walk, whose
+// population, counters and Philox state are left untouched.
+[[nodiscard]] cudaError_t equilibrate_walks(
+    DeviceEngineView device, EngineShape total, int sweeps,
+    int replicas_per_walk, const Energy* device_boundaries,
+    WalkDirection direction, cudaStream_t stream = nullptr) noexcept;
+
 // parents[destination] names a source in [0,R). A warp-coalesced gather into
 // workspace is completed before any live replica is overwritten. Identity
 // destinations are skipped. RNG state and per-call flip counts remain

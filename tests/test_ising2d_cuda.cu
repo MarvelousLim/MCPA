@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -137,6 +138,7 @@ __global__ void reference_equilibrate(DeviceEngineView device, EngineShape shape
     device.population.flip_counts[replica] = flips;
     device.philox[replica] = local;
 }
+
 
 Energy host_reference_energy(const Spin* spins, int L) {
     Energy energy = 0;
@@ -690,6 +692,85 @@ ISING_TEST_CASE("Heating frozen trajectory matches the independent reference") {
 
 ISING_TEST_CASE("Heating mixed trajectory matches the independent reference") {
     check_trajectory(WalkDirection::heating, TrajectoryKind::mixed, 9203);
+}
+
+ISING_TEST_CASE("CUDA independent walks preserve Philox and stopped replicas") {
+    constexpr int L = 5;
+    constexpr int per_walk = 37;
+    constexpr int walks = 4;
+    constexpr int replicas = per_walk * walks;
+    const EngineShape shape = mcpa::ising2d::make_engine_shape(L, replicas);
+    DeviceFixture fixture(L, replicas);
+    Energy* device_boundaries = nullptr;
+    require_cuda(cudaMalloc(&device_boundaries, walks * sizeof(Energy)),
+                 "allocate independent walk boundaries");
+
+    for (const WalkDirection direction :
+         {WalkDirection::cooling, WalkDirection::heating}) {
+        fixture.initialize(direction == WalkDirection::cooling ? 6001 : 6002);
+        fixture.initialize_population();
+        require_cuda(cudaMemset(fixture.production().population.flip_counts, 0x5a,
+                                mcpa::ising2d::flip_count_bytes(shape)),
+                     "mark production flip counters");
+        require_cuda(cudaMemset(fixture.reference().population.flip_counts, 0x5a,
+                                mcpa::ising2d::flip_count_bytes(shape)),
+                     "mark reference flip counters");
+
+        std::vector<Energy> boundaries = direction == WalkDirection::cooling
+            ? std::vector<Energy>{-12, 0, 12, std::numeric_limits<Energy>::max()}
+            : std::vector<Energy>{12, 0, -12, std::numeric_limits<Energy>::max()};
+        require_cuda(cudaMemcpy(device_boundaries, boundaries.data(),
+                                walks * sizeof(Energy), cudaMemcpyHostToDevice),
+                     "upload independent walk boundaries");
+        const auto initial_spins = fixture.spins(fixture.production());
+        const auto initial_energies = fixture.energies(fixture.production());
+        const auto initial_flips = fixture.flips(fixture.production());
+        const auto initial_rng = fixture.rng(fixture.production());
+
+        for (const int sweeps : {3, 2}) {
+            require_cuda(mcpa::ising2d::equilibrate_walks(
+                             fixture.production(), shape, sweeps, per_walk,
+                             device_boundaries, direction),
+                         "launch concurrent independent walks");
+            // Run the established single-walk oracle separately. The
+            // finished group receives no call, even on the second round.
+            const auto one = mcpa::ising2d::make_engine_shape(L, per_walk);
+            for (int w = 0; w < walks - 1; ++w) {
+                auto view = fixture.reference();
+                view.population.spins += w * per_walk * shape.site_count;
+                view.population.energies += w * per_walk;
+                view.population.flip_counts += w * per_walk;
+                view.philox += w * per_walk;
+                reference_equilibrate<<<reference_blocks(per_walk), reference_threads>>>(
+                    view, one, sweeps, boundaries[w], direction == WalkDirection::heating);
+                require_cuda(cudaPeekAtLastError(), "launch independent walk reference");
+            }
+            synchronize("independent walk trajectories");
+            fixture.compare_everything();
+
+            const auto spins = fixture.spins(fixture.production());
+            const auto energies = fixture.energies(fixture.production());
+            const auto flips = fixture.flips(fixture.production());
+            const auto rng = fixture.rng(fixture.production());
+            const std::size_t first = static_cast<std::size_t>(3 * per_walk);
+            const std::size_t end = static_cast<std::size_t>(4 * per_walk);
+            ISING_REQUIRE(std::equal(
+                initial_spins.begin() + first * shape.site_count,
+                initial_spins.begin() + end * shape.site_count,
+                spins.begin() + first * shape.site_count));
+            ISING_REQUIRE(std::equal(initial_energies.begin() + first,
+                                     initial_energies.begin() + end,
+                                     energies.begin() + first));
+            ISING_REQUIRE(std::equal(initial_flips.begin() + first,
+                                     initial_flips.begin() + end,
+                                     flips.begin() + first));
+            ISING_REQUIRE(std::memcmp(initial_rng.data()
+                                          + first * sizeof(PhiloxState),
+                                      rng.data() + first * sizeof(PhiloxState),
+                                      per_walk * sizeof(PhiloxState)) == 0);
+        }
+    }
+    cudaFree(device_boundaries);
 }
 
 ISING_TEST_CASE("CUDA automatic packed equilibration plan preserves odd-sized replicas") {

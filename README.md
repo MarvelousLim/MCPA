@@ -78,6 +78,13 @@ contract above.
 
 ## Automatic CUDA kernel selection
 
+Two decisions are automatic. The [package policy](#small-packages-and-profiling)
+chooses how many independent seeds share a GPU launch. The kernel policy
+chooses the spin representation for a single walk. A concurrent batch uses
+the byte representation. Both policies use deterministic rules with no
+trial launches or saved timing data. Force the original single-walk update
+path with `--execution serial --kernel reference`.
+
 The simulator selects an equilibration kernel once after initialization or
 checkpoint restore. The default is `auto`. Append `--kernel MODE` to override
 the `MCPA_KERNEL` environment variable for a single run. The library
@@ -170,7 +177,7 @@ The production entry point is:
 
 ```bash
 ./build/main_2d_ising seed L blocks threads nSteps heat \
-    [checkpoint_dir|none] [checkpoint_every_shells] [--kernel MODE] [--runs COUNT]
+    [checkpoint_dir|none] [checkpoint_every_shells] [--kernel MODE] [--runs COUNT] [--execution MODE]
 ```
 
 `heat` is exactly `0` for cooling or `1` for heating. `L >= 3`; blocks,
@@ -189,17 +196,51 @@ process, use a fresh output directory and append `--runs 8`.
 MCPA_OUTPUT_ROOT=package ./build/main_2d_ising 173 16 1 128 1 0 --runs 8
 ```
 
-The default is one run. A package runs consecutive seeds sequentially,
-sharing CUDA startup and initializing fresh simulation state and allocations
-for each seed. Each has its own output files, kernel decision, checkpoint
-identity and stopping condition. If a run fails, later seeds do not start.
-Seed overflow is rejected before the first run. For counts above one, packages without checkpoints check all output paths
-before starting. Checkpoint packages check for collisions per seed after
-checking for valid prior state. Checkpoint restarts skip completed
-seeds and resume valid partial states. A terminal full cull can occur before
-the ground state, especially with small populations.
+The default is one run. A package uses consecutive seeds, with separate
+populations, RNG states, boundaries, family histories, output files and
+stopping conditions. The GPU updates several walks in one launch when
+eligible. Each seed starts with Philox replica indices 0 through R−1.
+Resampling draws only from that seed's survivors. A finished walk skips
+all further proposals and consumes no random numbers. Its final full cull
+can precede the ground state, especially with small populations.
 
-Set `MCPA_PROFILE=1` for one additional line of timing totals per walk.
+| `--execution` | Behavior |
+|---|---|
+| `auto` (default) | Apply the rules below, without timing trial runs. |
+| `serial` | Process seeds one at a time in the same CUDA process. |
+| `batch` | Request up to 32 simultaneous walks using byte spins. |
+| `batch:N` | Request groups of at most N walks, with N from 2 to 32. |
+
+Automatic batching requires at least two seeds, no checkpoints and
+`--kernel auto` or `--kernel reference`. It applies when R ≤ 512 and
+R × L² × nSteps ≤ 1,000,000 per walk per shell. The width is the minimum of
+
+- the number of runs and 32,
+- `ceil(128 × SM_count / R)` to target one block per streaming multiprocessor,
+- `floor(L2_bytes / (2 × R × L²))` to keep byte spins within half of L2,
+- `floor(32 MiB / (R × L²))` to bound the combined spin allocation.
+
+Widths below two use serial execution. The final group uses the remaining
+seeds. A single leftover seed runs serially. Forced batching bypasses the
+work and occupancy estimates, with caps of 32 MiB of live spins and 65,536
+replicas per group. It rejects checkpoints, packed or timed kernel modes,
+and single-seed requests. Auto selects serial execution in those cases.
+The startup line for each seed reports the requested and actual execution
+and kernel modes, reasons, group width in walks, and packed group size in
+replicas. For example, `execution=batch width=8` describes eight independent
+walks even though each output still reports its own R.
+
+Before starting a fresh package, the simulator checks for seed overflow
+and existing outputs. Checkpoint packages check per seed, skip completed
+seeds and resume valid partial states. A failure stops subsequent groups.
+Files for active walks may be incomplete on error.
+
+Set `MCPA_PROFILE=1` for one additional line of timing totals per group.
+In concurrent mode the equilibration, transfer, replica-copy and shell
+timers in each main row describe the shared round. Do not sum those fields
+across seeds. Resampling times are per seed. The scientific columns stay
+unchanged. See [serial and concurrent timings](benchmarks/small/README.md#concurrent-walks).
+
 Startup covers device discovery and CUDA setup. Allocation includes device
 and host buffers. Initialization includes seeding or state upload. Statistics
 covers CPU shell and family calculations. Output covers writing and flushing
