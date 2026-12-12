@@ -137,6 +137,10 @@ per-shell timers. The plan lasts for this process only. Default startup and rest
 report `trial_replicas=0 trial_sweeps=0`. Explicit benchmark mode retunes
 from the current boundary on restart.
 
+The [offline size sweep](benchmarks/ising2d-range/README.md) found
+slowdowns on small lattices, especially with few sweeps. Use
+`MCPA_KERNEL=reference` for known slow cases.
+
 ### Local validation
 
 On the RTX 4060 Laptop GPU (SM 89, CUDA 12.4.131, GCC 11.4), auto chose
