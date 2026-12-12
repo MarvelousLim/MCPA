@@ -155,21 +155,17 @@ slowdowns on small lattices, especially with few sweeps. This motivated
 the population gate. See the [complete walk comparison](benchmarks/ising2d-walk/README.md)
 for process times and output validation.
 
-### Local validation
+### Validation and reproduction
 
-On the RTX 4060 Laptop GPU (SM 89, CUDA 12.4.131, GCC 11.4), auto chose
-8192 with zero trial replicas and zero trial sweeps for the L=100, R=131072,
-ten-sweep mixed fixture recorded in commit 37541bb under
-`optimization/results/2026-12-12/ising2d/packed100`. A temporary driver
-measured 0.94 ms cooling and 0.93 ms heating for plan construction. Both
-directions reproduced the reference total of 4173824280 accepted flips.
-This check covered the total, while the CUDA tests compare individual states.
+The [complete walk comparison](benchmarks/ising2d-walk/README.md) records
+process timings and scientific output hashes for both routes. The L=100,
+R=131072, ten-sweep measurement covers the first four cooling shells only.
+On the RTX 4060 Laptop GPU the selector used groups of 8192 replicas.
 
-In the earlier validation, all 35 tests passed. With deterministic timing and metadata enabled,
-reference, auto and packed:257 runs at seed 173, L=12, R=16384 and one
-sweep produced identical tables through the ±288 endpoints. To calibrate
-for a different GPU, compare the estimate with explicit benchmark mode
-on representative workloads.
+The [independent seed comparison](benchmarks/small/README.md#concurrent-walks)
+covers cooling and heating, uneven groups and the serial fallback. Run
+`./test.sh all` for the CPU, CUDA, process and checkpoint tests. They check
+spins, tracked energies, flip counts, Philox state and restart behavior.
 
 ## Functional simulator and output
 
