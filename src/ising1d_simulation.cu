@@ -450,7 +450,7 @@ void write_detailed_rows(FILE* file, std::uint64_t shell, int energy,
 
 } // namespace
 
-int main(int argc, char* argv[]) {
+int run_one(int argc, char* argv[]) {
     if (argc < 6 || argc > 8) {
 #ifdef MCPA_1D_ISING_LEGACY_L_SQUARED_CLI
         fprintf(stderr, "Usage: %s run_number L blocks threads nSteps [checkpoint_dir|none [checkpoint_shell_interval]]\n", argv[0]);
@@ -552,6 +552,14 @@ int main(int argc, char* argv[]) {
                 || size < static_cast<std::uintmax_t>(checkpoint_state.output_offsets[i])) {
                 fprintf(stderr, "ERROR: checkpoint output missing/short: %s\n",
                         paths[i].c_str());
+                return 3;
+            }
+        }
+    } else if (checkpoint_enabled) {
+        for (const std::string& path : paths) {
+            if (std::filesystem::exists(path)) {
+                fprintf(stderr, "ERROR: fresh checkpoint run would overwrite output: %s\n",
+                        path.c_str());
                 return 3;
             }
         }
@@ -711,6 +719,104 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "ERROR: could not mark checkpoint complete: %s\n",
                 checkpoint_error.c_str());
         return 3;
+    }
+    return 0;
+}
+
+int main(int argc, char* argv[]) {
+    int positional = 1;
+    while (positional < argc && std::strncmp(argv[positional], "--", 2) != 0)
+        ++positional;
+    if (argc == 2 && std::strcmp(argv[1], "--help") == 0) {
+#ifdef MCPA_1D_ISING_LEGACY_L_SQUARED_CLI
+        std::printf("Usage: %s run_number L blocks threads nSteps [checkpoint_dir|none [checkpoint_shell_interval]] [--runs COUNT] [--execution auto|serial]\n", argv[0]);
+#else
+        std::printf("Usage: %s run_number N blocks threads nSteps [checkpoint_dir|none [checkpoint_shell_interval]] [--runs COUNT] [--execution auto|serial]\n", argv[0]);
+#endif
+        std::puts("auto (default) and serial run consecutive seeds in this process.");
+        return 0;
+    }
+    if (positional < 6 || positional > 8) {
+#ifdef MCPA_1D_ISING_LEGACY_L_SQUARED_CLI
+        std::fprintf(stderr, "Usage: %s run_number L blocks threads nSteps [checkpoint_dir|none [checkpoint_shell_interval]] [--runs COUNT] [--execution auto|serial]\n", argv[0]);
+#else
+        std::fprintf(stderr, "Usage: %s run_number N blocks threads nSteps [checkpoint_dir|none [checkpoint_shell_interval]] [--runs COUNT] [--execution auto|serial]\n", argv[0]);
+#endif
+        return 2;
+    }
+    int runs = 1;
+    const char* execution = "auto";
+    bool runs_seen = false;
+    bool execution_seen = false;
+    for (int i = positional; i < argc; i += 2) {
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "ERROR: %s requires a value\n", argv[i]);
+            return 2;
+        }
+        if (std::strcmp(argv[i], "--runs") == 0 && !runs_seen) {
+            if (!parse_int_argument(argv[i + 1], "runs", 1, &runs)) return 2;
+            runs_seen = true;
+        } else if (std::strcmp(argv[i], "--execution") == 0 && !execution_seen) {
+            execution = argv[i + 1];
+            execution_seen = true;
+            if (std::strcmp(execution, "auto") != 0
+                && std::strcmp(execution, "serial") != 0) {
+                std::fprintf(stderr, "ERROR: --execution must be auto or serial\n");
+                return 2;
+            }
+        } else {
+            std::fprintf(stderr, "ERROR: unknown or repeated option %s\n", argv[i]);
+            return 2;
+        }
+    }
+    int first_seed = 0;
+    if (!parse_int_argument(argv[1], "run_number", 0, &first_seed)
+        || runs - 1 > INT_MAX - first_seed) {
+        std::fprintf(stderr, "ERROR: seed range exceeds INT_MAX\n");
+        return 2;
+    }
+    int N = 0, blocks = 0, threads = 0, n_steps = 0;
+    if (!parse_int_argument(argv[2], "N or L", 3, &N)
+        || !parse_int_argument(argv[3], "blocks", 1, &blocks)
+        || !parse_int_argument(argv[4], "threads", 1, &threads)
+        || !parse_int_argument(argv[5], "nSteps", 1, &n_steps)) return 2;
+#ifdef MCPA_1D_ISING_LEGACY_L_SQUARED_CLI
+    if (!checked_int_product(N, N, "L*L", &N)) return 2;
+#endif
+    int R = 0;
+    if (!checked_int_product(blocks, threads, "blocks*threads", &R)) return 2;
+
+    if (runs > 1) {
+        const char* checkpoint = positional >= 7 ? argv[6] : "none";
+        for (int offset = 0; offset < runs && std::strcmp(checkpoint, "none") == 0; ++offset) {
+            char base[64];
+            std::snprintf(base, sizeof(base), "1DIsing_N%d_R%d_nSteps%d_run%d",
+                          N, R, n_steps, first_seed + offset);
+            for (const char* suffix : {"_main.txt", "_agg_stats.txt", "_detailed_stats.txt"}) {
+                const std::string path = std::string("datasets/test/") + base + suffix;
+                if (std::filesystem::exists(path)) {
+                    std::fprintf(stderr, "ERROR: package would overwrite %s\n", path.c_str());
+                    return 2;
+                }
+            }
+        }
+    }
+    std::printf("1DIsing execution=%s execution_requested=%s width=1 runs=%d reason=%s\n",
+                runs > 1 ? "serial-package" : "serial", execution, runs,
+                runs > 1 ? "shared-cuda-context" : "single-run");
+    std::vector<std::string> arguments;
+    for (int i = 0; i < positional; ++i) arguments.emplace_back(argv[i]);
+    std::vector<char*> child_argv(positional + 1);
+    for (int i = 0; i < positional; ++i) child_argv[i] = arguments[i].data();
+    child_argv[positional] = nullptr;
+    for (int offset = 0; offset < runs; ++offset) {
+        char seed[32];
+        std::snprintf(seed, sizeof(seed), "%d", first_seed + offset);
+        child_argv[1] = seed;
+        if (runs > 1)
+            std::printf("seed=%d/%d run_number=%d\n", offset + 1, runs, first_seed + offset);
+        const int status = run_one(positional, child_argv.data());
+        if (status != 0) return status;
     }
     return 0;
 }

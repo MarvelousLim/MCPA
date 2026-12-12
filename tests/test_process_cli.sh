@@ -123,4 +123,42 @@ for name in \
     done
 done
 
+mkdir -p package-reference package-batched
+for seed in 51 52 53; do
+    (
+        cd package-reference
+        "${canonical}" "${seed}" 8 1 128 1 --execution serial \
+            >"run-${seed}.log" 2>&1
+    )
+done
+(
+    cd package-batched
+    "${canonical}" 51 8 1 128 1 --runs 3 --execution auto \
+        >package.log 2>&1
+    grep -q 'execution=serial-package execution_requested=auto width=1 runs=3 reason=shared-cuda-context' package.log
+)
+for seed in 51 52 53; do
+    base="1DIsing_N8_R128_nSteps1_run${seed}"
+    for suffix in _agg_stats.txt _detailed_stats.txt; do
+        cmp "package-reference/datasets/test/${base}${suffix}" \
+            "package-batched/datasets/test/${base}${suffix}"
+    done
+    diff -u \
+        <(cut --complement -f8,14- "package-reference/datasets/test/${base}_main.txt") \
+        <(cut --complement -f8,14- "package-batched/datasets/test/${base}_main.txt")
+done
+
+if (cd package-batched && "${canonical}" 52 8 1 128 1 none --runs 3 >/dev/null 2>&1); then
+    echo "FAIL: package accepted existing output" >&2
+    exit 1
+fi
+if (cd package-batched && "${canonical}" 2147483647 8 1 128 1 none --runs 2 >/dev/null 2>&1); then
+    echo "FAIL: package accepted seed overflow" >&2
+    exit 1
+fi
+if (cd package-batched && "${canonical}" 61 8 1 128 1 none --runs 2 --execution batch >/dev/null 2>&1); then
+    echo "FAIL: unsupported concurrent execution was accepted" >&2
+    exit 1
+fi
+
 echo "PASS: canonical/legacy CLIs emit exactly three versioned outputs with cap policy"
