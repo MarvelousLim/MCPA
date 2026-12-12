@@ -103,26 +103,27 @@ static FILE* open_output_file(const char* path, bool resuming) {
     return f;
 }
 
-static Files open_output_files(struct Params params, const char* outdir, int resuming) {
-    char path[256];
+static void format_output_path(char* path, size_t capacity,
+                               struct Params params, const char* outdir,
+                               const char* suffix) {
     char d_str[64];
     const char* heating = params.heat ? "Heating" : "";
     format_D_for_path(params.D_num, params.D_denum, d_str, sizeof(d_str));
+    snprintf(path, capacity,
+             "%s/2DBlume%s_q3_D%s_N%d_R%d_nSteps%d_run%d_%s",
+             outdir, heating, d_str, params.N, params.R, params.nSteps,
+             params.seed, suffix);
+}
+
+static Files open_output_files(struct Params params, const char* outdir, int resuming) {
+    char path[512];
     Files files;
 
-    snprintf(path, sizeof(path),
-             "%s/2DBlume%s_q3_D%s_N%d_R%d_nSteps%d_run%d_main.txt",
-             outdir, heating, d_str, params.N, params.R, params.nSteps, params.seed);
+    format_output_path(path, sizeof(path), params, outdir, "main.txt");
     files.main_file = open_output_file(path, resuming);
-
-    snprintf(path, sizeof(path),
-             "%s/2DBlume%s_q3_D%s_N%d_R%d_nSteps%d_run%d_agg_stats.txt",
-             outdir, heating, d_str, params.N, params.R, params.nSteps, params.seed);
+    format_output_path(path, sizeof(path), params, outdir, "agg_stats.txt");
     files.agg_stats_file = open_output_file(path, resuming);
-
-    snprintf(path, sizeof(path),
-             "%s/2DBlume%s_q3_D%s_N%d_R%d_nSteps%d_run%d_detailed_stats.txt",
-             outdir, heating, d_str, params.N, params.R, params.nSteps, params.seed);
+    format_output_path(path, sizeof(path), params, outdir, "detailed_stats.txt");
     files.detailed_stats_file = open_output_file(path, resuming);
 
     return files;
@@ -178,7 +179,7 @@ static bool parse_checkpoint_hours(const char* text, double* value) {
 
 /* ── Main ─────────────────────────────────────────────────────────────────── */
 
-int main(int argc, char* argv[]) {
+static int run_single(int argc, char* argv[], const char* execution) {
     if (argc < 8 || argc > 11) {
         fprintf(stderr,
                 "Usage: %s seed L blocks threads nSteps heat D [chk_dir] [chk_hours] [detail_cap]\n"
@@ -190,6 +191,7 @@ int main(int argc, char* argv[]) {
     }
 
     clock_t global_start = clock();
+    printf("[MCPA] model=blume-capel execution=%s seed=%s\n", execution, argv[1]);
 
     struct Params params{};
     int heat_value = 0;
@@ -489,6 +491,130 @@ int main(int argc, char* argv[]) {
     if (!checkpoint_completed) {
         fprintf(stderr, "ERROR: could not mark the completed checkpoint\n");
         return 1;
+    }
+    return 0;
+}
+
+int main(int argc, char* argv[]) {
+    int runs = 1;
+    const char* execution = "auto";
+    bool execution_set = false;
+    bool runs_set = false;
+    int positional = 1;
+    while (positional < argc && strncmp(argv[positional], "--", 2) != 0)
+        ++positional;
+    if (positional < 8 || positional > 11) {
+        fprintf(stderr,
+                "Usage: %s seed L blocks threads nSteps heat D [chk_dir] [chk_hours] [detail_cap] "
+                "[--runs COUNT] [--execution auto|serial|reset]\n",
+                argv[0]);
+        return 1;
+    }
+    for (int i = positional; i < argc; i += 2) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "ERROR: %s requires a value\n", argv[i]);
+            return 1;
+        }
+        if (strcmp(argv[i], "--runs") == 0) {
+            if (runs_set || !parse_int_argument(argv[i + 1], "runs", 1, 1024, &runs))
+                return 1;
+            runs_set = true;
+        } else if (strcmp(argv[i], "--execution") == 0 && !execution_set) {
+            execution = argv[i + 1];
+            execution_set = true;
+        } else {
+            fprintf(stderr, "ERROR: unknown option %s\n", argv[i]);
+            return 1;
+        }
+    }
+    if (strcmp(execution, "auto") != 0 && strcmp(execution, "serial") != 0
+        && strcmp(execution, "reset") != 0) {
+        fprintf(stderr, "ERROR: --execution must be auto, serial or reset\n");
+        return 1;
+    }
+    if (strcmp(execution, "reset") == 0 && runs < 2) {
+        fprintf(stderr, "ERROR: --execution reset requires --runs >= 2\n");
+        return 1;
+    }
+    int first_seed = 0;
+    if (!parse_int_argument(argv[1], "seed", 0, INT_MAX, &first_seed)
+        || runs - 1 > INT_MAX - first_seed) {
+        fprintf(stderr, "ERROR: seed range exceeds INT_MAX\n");
+        return 1;
+    }
+    const bool package = runs > 1;
+    const bool checkpoints_disabled = positional >= 9 && strcmp(argv[8], "none") == 0;
+    if (package) {
+        int L = 0, blocks = 0, threads = 0, sweeps = 0, heat = 0;
+        int D_num = 0, D_denum = 1, detail_cap = 100;
+        double checkpoint_hours = 0.25;
+        if (!parse_int_argument(argv[2], "L", 3, 46340, &L)
+            || !parse_int_argument(argv[3], "blocks", 1, INT_MAX, &blocks)
+            || !parse_int_argument(argv[4], "threads", 1, 1024, &threads)
+            || !parse_int_argument(argv[5], "nSteps", 1, INT_MAX, &sweeps)
+            || !parse_int_argument(argv[6], "heat", 0, 1, &heat)
+            || parse_D_from_string(argv[7], &D_num, &D_denum) != 0
+            || (positional >= 10 && !parse_checkpoint_hours(argv[9], &checkpoint_hours))
+            || (positional >= 11
+                && !parse_int_argument(argv[10], "detail_cap", -1, INT_MAX, &detail_cap)))
+            return 1;
+        const int64_t N = int64_t(L) * L;
+        const int64_t R = int64_t(blocks) * threads;
+        char path[512];
+        const char* output_dir = "./datasets/2DBlumeEnergyParts";
+        const int checkpoint_interval = static_cast<int>(checkpoint_hours * 3600.0);
+        const char* chk_dir = positional >= 9 && !checkpoints_disabled
+                            ? argv[8] : "checkpoints";
+        for (int i = 0; i < runs; ++i) {
+            const int seed = first_seed + i;
+            CheckpointManager manager{};
+            if (!checkpoint_init_bc(manager, L, static_cast<int>(N), static_cast<int>(R),
+                    sweeps, seed, D_num, D_denum, heat, detail_cap, chk_dir,
+                    !checkpoints_disabled, checkpoint_interval)) {
+                fprintf(stderr, "ERROR: cannot prepare package checkpoint identity for seed %d\n",
+                        seed);
+                return 1;
+            }
+            const bool restartable = !checkpoints_disabled
+                && (checkpoint_is_done(manager) || checkpoint_exists(manager));
+            struct Params output_params{};
+            output_params.heat = heat != 0;
+            output_params.D_num = D_num;
+            output_params.D_denum = D_denum;
+            output_params.N = static_cast<int>(N);
+            output_params.R = static_cast<int>(R);
+            output_params.nSteps = sweeps;
+            output_params.seed = seed;
+            for (const char* suffix : {"main.txt", "agg_stats.txt", "detailed_stats.txt"}) {
+                format_output_path(path, sizeof(path), output_params, output_dir, suffix);
+                if (std::filesystem::exists(path) && !restartable) {
+                    fprintf(stderr, "ERROR: package would overwrite %s\n", path);
+                    return 1;
+                }
+            }
+        }
+    }
+    char** single_argv = argv;
+    const int single_argc = positional;
+    char seed_text[32];
+    for (int i = 0; i < runs; ++i) {
+        snprintf(seed_text, sizeof(seed_text), "%d", first_seed + i);
+        single_argv[1] = seed_text;
+        const char* route = strcmp(execution, "auto") == 0
+            ? (runs > 1 ? "serial" : "single") : execution;
+        printf("[MCPA] policy=bc-v1 execution_requested=%s execution=%s run=%d/%d seed=%s\n",
+               execution, route, i + 1, runs, seed_text);
+        fflush(stdout);
+        if (strcmp(route, "reset") == 0 && i > 0) {
+            const cudaError_t reset_status = cudaDeviceReset();
+            if (reset_status != cudaSuccess) {
+                fprintf(stderr, "ERROR: CUDA context reset failed: %s\n",
+                        cudaGetErrorString(reset_status));
+                return 1;
+            }
+        }
+        const int status = run_single(single_argc, single_argv, route);
+        if (status != 0) return status;
     }
     return 0;
 }

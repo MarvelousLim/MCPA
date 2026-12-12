@@ -53,10 +53,20 @@ column except nondeterministic wall-clock timing to match an uninterrupted run.
 ## Run
 
 ```bash
-./build/main_bc seed L blocks threads nSteps heat D [checkpoint_dir] [checkpoint_hours] [detail_cap]
+./build/main_bc seed L blocks threads nSteps heat D [checkpoint_dir] [checkpoint_hours] [detail_cap] [--runs COUNT] [--execution auto|serial|reset]
 ```
 
-Here `heat=0` selects cooling and `heat=1` selects heating. Checkpoint hours may
+Here `heat=0` selects cooling and `heat=1` selects heating. Append
+`--runs COUNT` to process consecutive seeds in one process. `--execution auto`
+is the default. For multiple seeds it selects `serial`, reusing the CUDA
+context while retaining a separate simulation, RNG initialization, outputs
+and stopping condition per seed. `--execution reset` explicitly resets the
+CUDA context between seeds for comparison and requires at least two seeds. Each seed logs the requested and
+selected route. A fresh package with checkpointing disabled preflights every
+output path to avoid truncating an existing file. The seed range is limited
+to 0 through INT_MAX and packages are capped at 1024 seeds.
+
+Checkpoint hours may
 be any finite nonnegative decimal. `0` saves at every completed shell, which is
 useful for recovery tests; the default is 0.25 hours (15 minutes), independent
 of how often a user logs into the cluster.
@@ -102,3 +112,16 @@ resume a validated current/previous/tmp generation, fail without truncating on
 invalid state, and never silently replace orphan output. These scheduling rules
 are shared engineering practice; they do not transfer Baxter--Wu lattice,
 energy, observable, or symmetry assumptions into Blume--Capel.
+
+
+## Consecutive seed packages
+
+The single-process package route only reuses CUDA process context. It does not
+change the Blume–Capel update kernel or combine populations. An original-build
+comparison at L=4, R=32, one sweep, D=1.96 and cooling ran four seeds both as
+separate processes and with `--runs 4 --execution auto`. All 12 scientific
+output files matched after excluding per-shell timing and run-specific GPU
+memory metadata. On the local RTX 4060, elapsed time was 1.664 s for separate
+processes and 0.640 s for the package, a 2.60x speedup. This small, one-pair
+measurement includes CUDA startup and does not predict gains for large,
+GPU-bound runs. See [the reproduction script](benchmarks/blume-capel-package.py).
