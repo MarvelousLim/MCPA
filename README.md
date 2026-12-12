@@ -15,6 +15,8 @@ Obsolete notebooks, figures, IDE metadata, and alternate CUDA experiments were
 removed from the maintained tree; their provenance remains available in Git
 history.
 
+[Which optimization will my run use?](#automatic-execution-routes)
+
 ## Build
 
 Requirements: CMake 3.22 or newer, CUDA Toolkit 12.4, and a C++17 host
@@ -82,16 +84,28 @@ Both executables create `datasets/test` recursively and stop before simulation
 if any output cannot be opened. Their RNG, resampling parent law, strict cooling
 update, output schema, and checkpoint implementation are otherwise shared.
 
-Consecutive seed packages use `--runs COUNT`; `--execution auto` is the default
-and `--execution serial` explicitly selects the same sequential route. For
-example, `./build/main_1d_ising 173 8 1 128 1 none --runs 8` runs seeds 173
-through 180 in one process. It reuses the CUDA runtime context while creating
-each walk's own RNG state, population and output. The startup line reports
-the requested and selected execution mode, run count and reason. This version
-does not run multiple 1D walks in the same CUDA launch. Packages preflight all
-fresh output names. Checkpoint packages resume each seed independently, and a
-fresh checkpoint run refuses to overwrite output files when no valid checkpoint
-exists. `--help` lists the options.
+### Automatic execution routes
+
+The [execution selector](src/ising1d_simulation.cu) uses the number of
+consecutive seeds. Ring length N, replica count R, sweep count and GPU cache
+size do not change this choice.
+
+| Request | Startup `execution` | Startup `reason` |
+|---|---|---|
+| One seed (default) | `serial` | `single-run` |
+| `--runs 2` or more | `serial-package` | `shared-cuda-context` |
+
+For example, `./build/main_1d_ising 173 8 1 128 1 none --runs 8` runs seeds
+173 through 180 in one process. It pays CUDA startup once. Each walk gets
+its own RNG state, population and output. Both `--execution auto` (default)
+and `--execution serial` run one walk at a time, so the log shows `width=1`
+even for eight seeds.
+
+Packages preflight fresh output names. Checkpoint packages resume each seed
+independently. A fresh checkpoint run refuses to overwrite output files when
+no valid checkpoint exists. Use `--help` for the complete syntax.
+
+### Seed and cooling rules
 
 Parent selection uses an explicit PCG32 state seeded from `run_number`. Parents
 are still drawn uniformly with replacement from the surviving replicas. This
