@@ -68,8 +68,9 @@ then culls `E >= U`; heating selects `min(E > U)` and culls `E <= U`. The host
 API distinguishes `ok`, `terminal_full_cull`, and `no_next_shell` and preserves
 the full signed-64-bit shell value and exact unsigned cull count.
 
-Physical replica copying is a two-kernel gather/commit through a complete
-typed scratch population. This immutable snapshot prevents an in-place child
+Physical replica copying is a two-kernel gather/commit through a population-sized
+scratch buffer. One warp copies a changed row. Both phases skip unchanged
+destinations. This immutable snapshot prevents an in-place child
 write from corrupting a source used by another child. Spins and energies are
 copied; Philox streams and per-call flip counters stay attached to destination
 slots. Thus resampling does not alter the equilibration RNG-consumption
@@ -169,7 +170,7 @@ The production entry point is:
 
 ```bash
 ./build/main_2d_ising seed L blocks threads nSteps heat \
-    [checkpoint_dir|none] [checkpoint_every_shells] [--kernel MODE]
+    [checkpoint_dir|none] [checkpoint_every_shells] [--kernel MODE] [--runs COUNT]
 ```
 
 `heat` is exactly `0` for cooling or `1` for heating. `L >= 3`; blocks,
@@ -178,6 +179,36 @@ are checked before allocation. `blocks * threads` defines the replica count.
 The unsigned decimal seed initializes both Philox and the independent host
 PCG. Any parse, range, CUDA, directory, allocation, or required-file failure
 stops the run with a nonzero exit status.
+
+### Small packages and profiling
+
+To run eight independent seeds (173 through 180) on the same GPU in one
+process, use a fresh output directory and append `--runs 8`.
+
+```bash
+MCPA_OUTPUT_ROOT=package ./build/main_2d_ising 173 16 1 128 1 0 --runs 8
+```
+
+The default is one run. A package runs consecutive seeds sequentially,
+sharing CUDA startup and initializing fresh simulation state and allocations
+for each seed. Each has its own output files, kernel decision, checkpoint
+identity and stopping condition. If a run fails, later seeds do not start.
+Seed overflow is rejected before the first run. For counts above one, packages without checkpoints check all output paths
+before starting. Checkpoint packages check for collisions per seed after
+checking for valid prior state. Checkpoint restarts skip completed
+seeds and resume valid partial states. A terminal full cull can occur before
+the ground state, especially with small populations.
+
+Set `MCPA_PROFILE=1` for one additional line of timing totals per walk.
+Startup covers device discovery and CUDA setup. Allocation includes device
+and host buffers. Initialization includes seeding or state upload. Statistics
+covers CPU shell and family calculations. Output covers writing and flushing
+the tables and printing each shell. The main table's `copy_d2h_seconds`
+now includes reducing spins to exact signed magnetizations on the GPU
+before transferring those sums, energies and flip counts. Full spin
+arrays are still captured for checkpoints. See [measurements and scripts](benchmarks/small/README.md).
+
+### Checkpoint and output behavior
 
 Checkpointing is disabled when the optional argument is omitted or is `none`.
 An enabled directory is created recursively; the positive interval defaults to

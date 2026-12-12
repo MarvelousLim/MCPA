@@ -143,6 +143,7 @@ if(BUILD_TESTING AND MCPA_BUILD_TESTS)
     add_dependencies(mcpa_ising2d_process_tests main_2d_ising)
 
     set(MCPA_ISING2D_PROCESS_CASES
+        "Seed package matches independent runs and rejects overflow"
         "Bounded L=3 cooling process writes one complete terminal dataset"
         "Bounded L=3 heating process writes one complete terminal dataset"
     )

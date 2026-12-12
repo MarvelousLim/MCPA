@@ -322,3 +322,42 @@ ISING_TEST_CASE("SIGKILL cooling restart reproduces all outputs and done is a no
 ISING_TEST_CASE("SIGKILL heating restart reproduces all outputs and done is a no-op") {
     check_sigkill_restart(true);
 }
+
+ISING_TEST_CASE("Seed package matches independent runs and rejects overflow") {
+    char tmp[] = "/tmp/mcpa-package-XXXXXX";
+    ISING_REQUIRE(mkdtemp(tmp) != nullptr);
+    const std::filesystem::path root(tmp);
+    auto launch = [&](const std::string& dir, const std::string& seed,
+                      const std::string& options) {
+        const std::string cmd = "MCPA_DETERMINISTIC_TIMINGS=1 MCPA_DETERMINISTIC_RUN_METADATA=1 "
+            "MCPA_OUTPUT_ROOT='" + (root / dir).string() + "' '" + ising_process_binary()
+            + "' " + seed + " 8 1 128 1 1 " + options + " > /dev/null 2>&1";
+        const int status = std::system(cmd.c_str());
+        ISING_REQUIRE(status != -1 && WIFEXITED(status));
+        return WEXITSTATUS(status);
+    };
+    ISING_REQUIRE(launch("bad", "18446744073709551615", "--runs 2") != 0);
+    ISING_REQUIRE(launch("bad", "7", "--runs 0") != 0);
+    ISING_REQUIRE(!std::filesystem::exists(root / "bad"));
+    ISING_REQUIRE(launch("package", "7", "--runs 2 --kernel packed:13") == 0);
+    ISING_REQUIRE(launch("package", "7", "--runs 2") != 0);
+    ISING_REQUIRE(launch("package", "6", "--runs 2") != 0);
+    for (const auto& file : std::filesystem::directory_iterator(root / "package" / "2DIsing"))
+        ISING_REQUIRE(file.path().filename().string().find("_run6_") == std::string::npos);
+    const auto checkpoint = (root / "resume").string() + " 10 --runs 2";
+    ISING_REQUIRE(launch("package", "7", checkpoint) != 0);
+    ISING_REQUIRE(launch("resumed", "7", checkpoint) == 0);
+    ISING_REQUIRE(launch("resumed", "7", checkpoint) == 0);
+    for (const auto& seed : {"7", "8"})
+        ISING_REQUIRE(launch("single", seed, "--kernel reference") == 0);
+    int matched = 0;
+    for (const auto& file : std::filesystem::directory_iterator(root / "single" / "2DIsing")) {
+        ISING_REQUIRE(read_binary(file.path()) ==
+                      read_binary(root / "package" / "2DIsing" / file.path().filename()));
+        ISING_REQUIRE(read_binary(file.path()) ==
+                      read_binary(root / "resumed" / "2DIsing" / file.path().filename()));
+        ++matched;
+    }
+    ISING_REQUIRE(matched == 6);
+    std::filesystem::remove_all(root);
+}

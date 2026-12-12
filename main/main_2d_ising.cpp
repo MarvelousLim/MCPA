@@ -275,7 +275,7 @@ struct ShellStatistics {
 };
 
 ShellStatistics calculate_shell_statistics(
-    const std::vector<Spin>& spins, const std::vector<Energy>& energies,
+    const std::vector<Energy>& magnetizations, const std::vector<Energy>& energies,
     const std::vector<FlipCount>& flips, const std::vector<FamilyId>& families,
     EngineShape shape, Energy shell) {
     ShellStatistics result;
@@ -286,11 +286,7 @@ ShellStatistics calculate_shell_statistics(
         result.flip_sum += flips[replica];
         result.flip_min = std::min(result.flip_min, flips[replica]);
         result.flip_max = std::max(result.flip_max, flips[replica]);
-        Energy magnetization = 0;
-        const std::size_t shift
-            = static_cast<std::size_t>(replica) * shape.site_count;
-        for (int site = 0; site < shape.site_count; ++site)
-            magnetization += spins[shift + site];
+        const Energy magnetization = magnetizations[replica];
         result.absolute_magnetization_sum += std::abs(magnetization);
         result.magnetization_sq_sum
             += static_cast<long double>(magnetization) * magnetization;
@@ -316,7 +312,7 @@ ShellStatistics calculate_shell_statistics(
 void write_shell(OutputFiles& files, const ResampleResult& resample,
                  const FamilyMetrics& population_families,
                  const ShellStatistics& shell,
-                 const std::vector<Spin>& spins,
+                 const std::vector<Energy>& magnetizations,
                  const std::vector<Energy>& energies,
                  const std::vector<FlipCount>& flips,
                  const std::vector<FamilyId>& measured_families,
@@ -371,11 +367,7 @@ void write_shell(OutputFiles& files, const ResampleResult& resample,
     for (int replica = 0;
          replica < shape.replicas && written < detailed_cap; ++replica) {
         if (energies[replica] != resample.boundary) continue;
-        Energy magnetization = 0;
-        const std::size_t shift
-            = static_cast<std::size_t>(replica) * shape.site_count;
-        for (int site = 0; site < shape.site_count; ++site)
-            magnetization += spins[shift + site];
+        const Energy magnetization = magnetizations[replica];
         const Energy absolute_magnetization = std::abs(magnetization);
         const Energy magnetization_sq = magnetization * magnetization;
         files.detailed << resample.boundary << '\t' << replica << '\t'
@@ -390,24 +382,8 @@ void write_shell(OutputFiles& files, const ResampleResult& resample,
     files.detailed.flush();
 }
 
-int run(int argc, char* argv[]) {
-    const char* configured_kernel = std::getenv("MCPA_KERNEL");
-    std::string kernel_mode = configured_kernel ? configured_kernel : "auto";
-    if (argc >= 2 && std::string(argv[argc - 1]) == "--kernel")
-        throw std::invalid_argument("--kernel requires a mode");
-    if (argc >= 9 && std::string(argv[argc - 2]) == "--kernel") {
-        kernel_mode = argv[argc - 1];
-        argc -= 2;
-    }
-    if (argc < 7 || argc > 9 || (argc >= 8 && std::string(argv[7]) == "--kernel")) {
-        std::cerr << "Usage: " << argv[0]
-                  << " seed L blocks threads nSteps heat"
-                     " [checkpoint_dir|none] [checkpoint_every_shells] [--kernel MODE]\n"
-                     "  heat: 0=cooling, 1=heating\n";
-        return 2;
-    }
-
-    const std::uint64_t seed = parse_u64(argv[1], "seed");
+int run_one(int argc, char* argv[], std::uint64_t seed,
+            const std::string& kernel_mode, int runs, int index) {
     const int L = parse_positive_int(argv[2], "L");
     const int blocks = parse_positive_int(argv[3], "blocks");
     const int threads = parse_positive_int(argv[4], "threads");
@@ -436,12 +412,13 @@ int run(int argc, char* argv[]) {
         output_root_text = "./datasets";
     const std::filesystem::path output_directory
         = std::filesystem::path(output_root_text) / "2DIsing";
-    const std::string basename
+    const std::string prefix
         = std::string("2DIsing") + (heat_value ? "Heating" : "")
         + "_N" + std::to_string(shape.site_count)
         + "_R" + std::to_string(shape.replicas)
         + "_nSteps" + std::to_string(sweeps)
-        + "_run" + std::to_string(seed);
+        + "_run";
+    const std::string basename = prefix + std::to_string(seed);
     const WalkDirection direction = heat_value ? WalkDirection::heating
                                                : WalkDirection::cooling;
     const bool checkpoint_enabled
@@ -468,6 +445,19 @@ int run(int argc, char* argv[]) {
                                      + restored.diagnostics);
     }
 
+    const bool profile = std::getenv("MCPA_PROFILE") != nullptr;
+    const auto setup_start = Clock::now();
+    if (runs > 1 && !restored.found) {
+        // Preflight an ordinary package before any seed runs. Checkpoint
+        // packages need the per-seed restore decision before checking files.
+        const int check_count = !checkpoint_enabled && index == 0 ? runs : 1;
+        for (int offset = 0; offset < check_count; ++offset) {
+            const auto name = prefix + std::to_string(seed + offset);
+            for (const auto& path : output_paths(output_directory, name))
+                if (std::filesystem::exists(path))
+                    throw std::runtime_error("package would overwrite " + path.string());
+        }
+    }
     int device_count = 0;
     require_cuda(cudaGetDeviceCount(&device_count), "query CUDA devices");
     if (device_count == 0) throw std::runtime_error("no accessible NVIDIA GPU");
@@ -492,6 +482,8 @@ int run(int argc, char* argv[]) {
               << (restored.found ? " resumed" : " fresh") << '\n';
 
     RunGpuMetadata gpu_metadata = collect_gpu_metadata_before_setup(properties);
+    const double startup = seconds_since(setup_start);
+    const auto allocation_start = Clock::now();
     DeviceRun device(shape);
     collect_gpu_metadata_after_setup(gpu_metadata);
     if (std::getenv("MCPA_DETERMINISTIC_RUN_METADATA") != nullptr) {
@@ -499,29 +491,30 @@ int run(int argc, char* argv[]) {
     }
     bool gpu_metadata_pending = !restored.found;
 
-    std::vector<Spin> spins(static_cast<std::size_t>(shape.site_count)
-                            * shape.replicas);
+    std::vector<Energy> magnetizations(shape.replicas);
     std::vector<Energy> energies(shape.replicas);
     std::vector<FlipCount> flips(shape.replicas);
     std::vector<ReplicaIndex> order(shape.replicas);
     std::vector<ReplicaIndex> parents(shape.replicas);
     std::vector<FamilyId> families(shape.replicas);
     std::vector<FamilyId> measured_families(shape.replicas);
+    const double allocation = seconds_since(allocation_start);
+    const auto init_start = Clock::now();
     const SquareTorus model(L);
     Energy boundary = model.outside_spectrum_sentinel(direction);
     std::uint64_t completed_shells = 0;
     ResamplingRngState resampling_rng = seed_resampling_rng(seed);
     if (restored.found) {
-        spins = std::move(restored.state.spins);
         energies = std::move(restored.state.energies);
         families = std::move(restored.state.families);
         order = std::move(restored.state.order);
         boundary = restored.state.boundary;
         completed_shells = restored.state.completed_shells;
         resampling_rng = restored.state.resampling_rng;
-        require_cuda(cudaMemcpy(device.engine.population.spins, spins.data(),
+        require_cuda(cudaMemcpy(device.engine.population.spins, restored.state.spins.data(),
                                 spin_bytes(shape), cudaMemcpyHostToDevice),
                      "restore checkpoint spins");
+        std::vector<Spin>().swap(restored.state.spins);
         require_cuda(cudaMemcpy(device.engine.population.energies, energies.data(),
                                 energy_bytes(shape), cudaMemcpyHostToDevice),
                      "restore checkpoint energies");
@@ -538,6 +531,8 @@ int run(int argc, char* argv[]) {
     }
     require_cuda(cudaDeviceSynchronize(), "initialize or restore population");
 
+    const double initialization = seconds_since(init_start);
+    double statistics = 0, output = 0;
     const auto tuning_start = Clock::now();
     const EquilibrationPlan plan(device.engine, shape, sweeps, boundary, direction, kernel_mode);
     std::cout << "Ising kernel=" << (plan.group_size() ? "packed" : "reference")
@@ -576,9 +571,14 @@ int run(int argc, char* argv[]) {
         double equilibrate_seconds = seconds_since(equilibrate_start);
 
         const auto copy_start = Clock::now();
-        require_cuda(cudaMemcpy(spins.data(), device.engine.population.spins,
-                                spin_bytes(shape), cudaMemcpyDeviceToHost),
-                     "copy spins to host");
+        // The gather scratch is idle until resampling. Read these exact
+        // integer sums before the next gather can overwrite them.
+        require_cuda(compute_magnetizations(device.engine.population,
+                                             device.workspace.energies, shape),
+                     "measure magnetizations");
+        require_cuda(cudaMemcpy(magnetizations.data(), device.workspace.energies,
+                                energy_bytes(shape), cudaMemcpyDeviceToHost),
+                     "copy magnetizations to host");
         require_cuda(cudaMemcpy(energies.data(), device.engine.population.energies,
                                 energy_bytes(shape), cudaMemcpyDeviceToHost),
                      "copy energies to host");
@@ -597,11 +597,13 @@ int run(int argc, char* argv[]) {
         if (result.status == ResampleStatus::no_next_shell)
             throw std::runtime_error("no next strict shell before a terminal full cull");
 
+        const auto statistics_start = profile ? Clock::now() : Clock::time_point{};
         const ShellStatistics shell = calculate_shell_statistics(
-            spins, energies, flips, measured_families, shape, result.boundary);
+            magnetizations, energies, flips, measured_families, shape, result.boundary);
         const FamilyMetrics population_families
             = calculate_family_metrics(families.data(), shape.replicas);
 
+        if (profile) statistics += seconds_since(statistics_start);
         double replica_copy_seconds = 0.0;
         if (result.status == ResampleStatus::ok) {
             const auto replica_copy_start = Clock::now();
@@ -625,7 +627,8 @@ int run(int argc, char* argv[]) {
             replica_copy_seconds = 0.0;
             shell_seconds = 0.0;
         }
-        write_shell(files, result, population_families, shell, spins, energies,
+        const auto output_start = profile ? Clock::now() : Clock::time_point{};
+        write_shell(files, result, population_families, shell, magnetizations, energies,
                     flips, measured_families, shape, sweeps, detailed_cap,
                     equilibrate_seconds, copy_d2h_seconds, resample_seconds,
                     replica_copy_seconds, shell_seconds,
@@ -635,6 +638,7 @@ int run(int argc, char* argv[]) {
                   << " nCull=" << result.culled
                   << " X=" << std::setprecision(17) << result.culling_fraction
                   << " status=" << resample_status_name(result.status) << '\n';
+        if (profile) output += seconds_since(output_start);
         boundary = result.boundary;
         completed_shells = shell_count;
         if (result.status == ResampleStatus::terminal_full_cull) {
@@ -653,7 +657,7 @@ int run(int argc, char* argv[]) {
             checkpoint.completed_shells = completed_shells;
             checkpoint.output_offsets = output_offsets(files);
             checkpoint.resampling_rng = resampling_rng;
-            checkpoint.spins.resize(spins.size());
+            checkpoint.spins.resize(spin_bytes(shape) / sizeof(Spin));
             checkpoint.energies.resize(energies.size());
             checkpoint.families = families;
             checkpoint.order = order;
@@ -675,8 +679,53 @@ int run(int argc, char* argv[]) {
                     std::chrono::milliseconds(checkpoint_pause_ms));
         }
     }
+    if (profile)
+        std::cout << "profile_seconds startup=" << startup << " allocation=" << allocation
+                  << " initialization=" << initialization << " statistics=" << statistics
+                  << " output=" << output << '\n';
     std::cout << "completed with one terminal full-cull row after "
               << shell_count << " shells\n";
+    return 0;
+}
+
+int run(int argc, char* argv[]) {
+    const char* configured = std::getenv("MCPA_KERNEL");
+    std::string kernel_mode = configured ? configured : "auto";
+    int runs = 1;
+    bool kernel_set = false, runs_set = false;
+    int positional = 7;
+    while (positional < argc && std::string(argv[positional]).find("--") != 0)
+        ++positional;
+    if (argc < 7 || positional > 9) {
+        std::cerr << "Usage: " << argv[0]
+                  << " seed L blocks threads nSteps heat"
+                     " [checkpoint_dir|none] [checkpoint_every_shells]"
+                     " [--kernel MODE] [--runs COUNT]\n"
+                     "  heat: 0=cooling, 1=heating\n";
+        return 2;
+    }
+    for (int i = positional; i < argc; i += 2) {
+        const std::string option = argv[i];
+        if (i + 1 == argc) throw std::invalid_argument(option + " requires a value");
+        if (option == "--kernel" && !kernel_set) {
+            kernel_mode = argv[i + 1];
+            kernel_set = true;
+        } else if (option == "--runs" && !runs_set) {
+            runs = parse_positive_int(argv[i + 1], "runs");
+            runs_set = true;
+        } else {
+            throw std::invalid_argument("unknown or repeated option: " + option);
+        }
+    }
+    const auto first = parse_u64(argv[1], "seed");
+    if (first > std::numeric_limits<std::uint64_t>::max() - (runs - 1))
+        throw std::overflow_error("seed range exceeds UINT64_MAX");
+    for (int i = 0; i < runs; ++i) {
+        if (runs > 1)
+            std::cout << "run=" << i + 1 << "/" << runs << " seed=" << first + i << '\n';
+        const int status = run_one(positional, argv, first + i, kernel_mode, runs, i);
+        if (status != 0) return status;
+    }
     return 0;
 }
 

@@ -7,9 +7,15 @@ namespace mcpa::ising2d {
 namespace {
 
 constexpr int threads_per_block = 128;
+constexpr int warp_size = 32;
+constexpr int warps_per_block = threads_per_block / warp_size;
 
 [[nodiscard]] int block_count(int replicas) noexcept {
-    return (replicas + threads_per_block - 1) / threads_per_block;
+    return 1 + (replicas - 1) / threads_per_block;
+}
+
+[[nodiscard]] int row_block_count(int replicas) noexcept {
+    return 1 + (replicas - 1) / warps_per_block;
 }
 
 [[nodiscard]] bool valid_shape(EngineShape shape) noexcept {
@@ -74,6 +80,23 @@ __global__ void compute_energies_kernel(DevicePopulationView device,
         = full_energy(spins, shape.linear_size, shape.site_count);
 }
 
+__global__ void compute_magnetizations_kernel(DevicePopulationView population,
+                                              Energy* output,
+                                              EngineShape shape) {
+    const int row = blockIdx.x * warps_per_block + threadIdx.x / warp_size;
+    const int lane = threadIdx.x & (warp_size - 1);
+    if (row >= shape.replicas) return;
+
+    const Spin* spins = population.spins
+                      + static_cast<std::size_t>(row) * shape.site_count;
+    Energy sum = 0;
+    for (unsigned site = lane; site < static_cast<unsigned>(shape.site_count); site += warp_size)
+        sum += static_cast<Energy>(spins[site]);
+    for (int offset = warp_size / 2; offset > 0; offset /= 2)
+        sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    if (lane == 0) output[row] = sum;
+}
+
 __global__ void equilibrate_kernel(DeviceEngineView device, EngineShape shape,
                                    int attempts, Energy boundary,
                                    WalkDirection direction) {
@@ -114,30 +137,38 @@ __global__ void gather_replicas_kernel(DevicePopulationView population,
                                        const ReplicaIndex* parents,
                                        DeviceReplicaCopyWorkspace workspace,
                                        EngineShape shape) {
-    const int destination = blockIdx.x * blockDim.x + threadIdx.x;
+    const int destination = blockIdx.x * warps_per_block
+                         + threadIdx.x / warp_size;
     if (destination >= shape.replicas) return;
     const ReplicaIndex source = parents[destination];
-    if (source < 0 || source >= shape.replicas) return;
+    if (source == destination || source < 0 || source >= shape.replicas) return;
     const std::size_t destination_shift
         = static_cast<std::size_t>(destination) * shape.site_count;
     const std::size_t source_shift
         = static_cast<std::size_t>(source) * shape.site_count;
-    for (int site = 0; site < shape.site_count; ++site)
+    const int lane = threadIdx.x & (warp_size - 1);
+    for (unsigned site = lane; site < static_cast<unsigned>(shape.site_count); site += warp_size)
         workspace.spins[destination_shift + site]
             = population.spins[source_shift + site];
-    workspace.energies[destination] = population.energies[source];
+    if (lane == 0)
+        workspace.energies[destination] = population.energies[source];
 }
 
 __global__ void commit_replicas_kernel(DevicePopulationView population,
+                                       const ReplicaIndex* parents,
                                        DeviceReplicaCopyWorkspace workspace,
                                        EngineShape shape) {
-    const int destination = blockIdx.x * blockDim.x + threadIdx.x;
+    const int destination = blockIdx.x * warps_per_block
+                         + threadIdx.x / warp_size;
     if (destination >= shape.replicas) return;
+    if (parents[destination] == destination) return;
     const std::size_t shift
         = static_cast<std::size_t>(destination) * shape.site_count;
-    for (int site = 0; site < shape.site_count; ++site)
+    const int lane = threadIdx.x & (warp_size - 1);
+    for (unsigned site = lane; site < static_cast<unsigned>(shape.site_count); site += warp_size)
         population.spins[shift + site] = workspace.spins[shift + site];
-    population.energies[destination] = workspace.energies[destination];
+    if (lane == 0)
+        population.energies[destination] = workspace.energies[destination];
 }
 
 } // namespace
@@ -201,6 +232,17 @@ cudaError_t compute_energies(DevicePopulationView device, EngineShape shape,
     return cudaPeekAtLastError();
 }
 
+cudaError_t compute_magnetizations(DevicePopulationView population,
+                                   Energy* output, EngineShape shape,
+                                   cudaStream_t stream) noexcept {
+    if (!valid_shape(shape) || population.spins == nullptr || output == nullptr)
+        return cudaErrorInvalidValue;
+    compute_magnetizations_kernel<<<row_block_count(shape.replicas),
+                                    threads_per_block, 0, stream>>>(
+        population, output, shape);
+    return cudaPeekAtLastError();
+}
+
 cudaError_t equilibrate(DeviceEngineView device, EngineShape shape, int sweeps,
                         Energy boundary, WalkDirection direction,
                         cudaStream_t stream) noexcept {
@@ -225,13 +267,13 @@ cudaError_t copy_replicas(DevicePopulationView population,
         || workspace.spins == population.spins
         || workspace.energies == population.energies)
         return cudaErrorInvalidValue;
-    const int blocks = block_count(shape.replicas);
+    const int blocks = row_block_count(shape.replicas);
     gather_replicas_kernel<<<blocks, threads_per_block, 0, stream>>>(
         population, parents, workspace, shape);
     cudaError_t status = cudaPeekAtLastError();
     if (status != cudaSuccess) return status;
     commit_replicas_kernel<<<blocks, threads_per_block, 0, stream>>>(
-        population, workspace, shape);
+        population, parents, workspace, shape);
     return cudaPeekAtLastError();
 }
 

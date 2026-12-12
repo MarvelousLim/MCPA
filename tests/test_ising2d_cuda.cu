@@ -459,7 +459,7 @@ ISING_TEST_CASE("CUDA full energy matches an independent reference") {
 
 ISING_TEST_CASE("CUDA replica copying uses an immutable source snapshot") {
     constexpr int replicas = 137;
-    const EngineShape shape = mcpa::ising2d::make_engine_shape(3, replicas);
+    const EngineShape shape = mcpa::ising2d::make_engine_shape(11, replicas);
     std::vector<Spin> source_spins(
         static_cast<std::size_t>(shape.site_count) * replicas);
     std::vector<Energy> source_energies(replicas);
@@ -469,7 +469,7 @@ ISING_TEST_CASE("CUDA replica copying uses an immutable source snapshot") {
         source_energies[replica] = 1000003LL * replica - 71;
         source_flips[replica] = static_cast<FlipCount>(replica * 11 + 5);
         parents[replica] = static_cast<ReplicaIndex>(
-            replica % 7 == 0 ? 1 : (replica * 53 + 17) % replicas);
+            replica % 5 == 0 ? replica : (replica % 7 == 0 ? 1 : (replica * 53 + 17) % replicas));
         for (int site = 0; site < shape.site_count; ++site) {
             source_spins[static_cast<std::size_t>(replica) * shape.site_count + site]
                 = ((replica * 7 + site * 3) & 1) == 0 ? -1 : 1;
@@ -513,6 +513,18 @@ ISING_TEST_CASE("CUDA replica copying uses an immutable source snapshot") {
                                 * sizeof(ReplicaIndex),
                             cudaMemcpyHostToDevice),
                  "upload parent indices");
+    require_cuda(mcpa::ising2d::compute_magnetizations(
+                     population, workspace.energies, shape), "measure signed sums");
+    std::vector<Energy> sums(replicas);
+    require_cuda(cudaMemcpy(sums.data(), workspace.energies,
+                            mcpa::ising2d::energy_bytes(shape), cudaMemcpyDeviceToHost),
+                 "download magnetizations");
+    for (int replica = 0; replica < replicas; ++replica) {
+        Energy expected = 0;
+        for (int site = 0; site < shape.site_count; ++site)
+            expected += source_spins[replica * shape.site_count + site];
+        ISING_REQUIRE(sums[replica] == expected);
+    }
     require_cuda(mcpa::ising2d::copy_replicas(
                      population, device_parents, workspace, shape),
                  "launch safe replica copy");

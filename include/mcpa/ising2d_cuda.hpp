@@ -68,15 +68,22 @@ struct EngineShape {
     DevicePopulationView device, EngineShape shape,
     cudaStream_t stream = nullptr) noexcept;
 
+// Computes the exact signed spin sum for each replica, without touching
+// population energies, flip counts, or random-number state.
+[[nodiscard]] cudaError_t compute_magnetizations(
+    DevicePopulationView population, Energy* output, EngineShape shape,
+    cudaStream_t stream = nullptr) noexcept;
+
 // Performs site-flip attempts under the strict directional constraint and
 // writes the accepted count for this call. Requires sweeps >= 0.
 [[nodiscard]] cudaError_t equilibrate(
     DeviceEngineView device, EngineShape shape, int sweeps, Energy boundary,
     WalkDirection direction, cudaStream_t stream = nullptr) noexcept;
 
-// parents[destination] names a source in [0,R). A gather into workspace is
-// completed before any live replica is overwritten. RNG state and per-call
-// flip counts remain attached to destination slots and are not copied.
+// parents[destination] names a source in [0,R). A warp-coalesced gather into
+// workspace is completed before any live replica is overwritten. Identity
+// destinations are skipped. RNG state and per-call flip counts remain
+// attached to destination slots and are not copied.
 [[nodiscard]] cudaError_t copy_replicas(
     DevicePopulationView population, const ReplicaIndex* parents,
     DeviceReplicaCopyWorkspace workspace, EngineShape shape,
