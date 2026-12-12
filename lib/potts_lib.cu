@@ -241,20 +241,33 @@ static __global__ void update_replicas_coalesced_kernel(
     if (lane == 0) device.E[replica] = device.E[source];
 }
 
-void update_replicas(struct PottsMemoryPointers device, struct PottsParams params) {
-    const char* configured = getenv("MCPA_POTTS_COPY");
-    const char* mode = configured ? configured : "auto";
+const char* potts_copy_route(struct PottsParams params, const char* mode) {
+    if (!mode || !mode[0]) mode = "auto";
     if (strcmp(mode, "auto") != 0 && strcmp(mode, "reference") != 0
             && strcmp(mode, "coalesced") != 0) {
-        fprintf(stderr, "MCPA_POTTS_COPY must be auto, reference or coalesced\n");
-        std::abort();
+        return nullptr;
     }
     const bool optimized = strcmp(mode, "coalesced") == 0
         || (strcmp(mode, "auto") == 0 && params.R >= 128 && params.N >= 32);
+    return optimized ? "coalesced" : "reference";
+}
+
+void update_replicas(struct PottsMemoryPointers device, struct PottsParams params,
+                     const char* mode) {
+    if (!mode) {
+        mode = getenv("MCPA_POTTS_COPY");
+        if (!mode) mode = "auto";
+    }
+    const char* route = potts_copy_route(params, mode);
+    if (!route) {
+        fprintf(stderr, "Potts copy mode must be auto, reference or coalesced\n");
+        std::abort();
+    }
+    const bool optimized = strcmp(route, "coalesced") == 0;
     if (optimized) {
         constexpr int threads = 128;
         const int replicas_per_block = threads / 32;
-        const int blocks = (params.R + replicas_per_block - 1) / replicas_per_block;
+        const int blocks = 1 + (params.R - 1) / replicas_per_block;
         update_replicas_coalesced_kernel<<<blocks, threads>>>(device, params);
     } else {
         update_replicas_reference_kernel<<<params.blocks, params.threads>>>(device, params);

@@ -96,7 +96,10 @@ void initialize_population(void* curand_states, struct PottsMemoryPointers devic
 void calc_device_energy(struct PottsMemoryPointers device, struct PottsParams params);
 void equilibrate(void* curand_states, struct PottsMemoryPointers device,
                  struct PottsParams params, int U);
-void update_replicas(struct PottsMemoryPointers device, struct PottsParams params);
+/* Resolve one deterministic route. `auto`, `reference`, and `coalesced`. */
+const char* potts_copy_route(struct PottsParams params, const char* mode);
+void update_replicas(struct PottsMemoryPointers device, struct PottsParams params,
+                     const char* mode = nullptr);
 
 PottsResampleResult resample(int* E, int* order, int* update,
                              int* replica_family, int R, int* U, bool heat);

@@ -81,15 +81,13 @@ static std::string rectangular_token(std::string value) {
 }
 
 int main(int argc, char* argv[]) {
+    const char* cli_copy_mode = nullptr;
     if (argc >= 2 && strcmp(argv[argc - 1], "--copy") == 0) {
         fprintf(stderr, "--copy requires auto, reference or coalesced\n");
         return 2;
     }
     if (argc >= 3 && strcmp(argv[argc - 2], "--copy") == 0) {
-        if (setenv("MCPA_POTTS_COPY", argv[argc - 1], 1) != 0) {
-            fprintf(stderr, "Could not set replica-copy override\n");
-            return 2;
-        }
+        cli_copy_mode = argv[argc - 1];
         argc -= 2;
     }
     if (argc < 8 || argc > 10) {
@@ -134,15 +132,15 @@ int main(int argc, char* argv[]) {
     params.N = static_cast<int>(N_wide);
     params.R = static_cast<int>(R_wide);
     params.heat = heat_value != 0;
-    const char* copy_mode_text = getenv("MCPA_POTTS_COPY");
-    const char* copy_mode = copy_mode_text ? copy_mode_text : "auto";
-    if (strcmp(copy_mode, "auto") != 0 && strcmp(copy_mode, "reference") != 0
-            && strcmp(copy_mode, "coalesced") != 0) {
-        fprintf(stderr, "MCPA_POTTS_COPY must be auto, reference or coalesced\n");
+    const char* copy_mode = cli_copy_mode;
+    if (!copy_mode) copy_mode = getenv("MCPA_POTTS_COPY");
+    if (!copy_mode) copy_mode = "auto";
+    const char* copy_route = potts_copy_route(params, copy_mode);
+    if (!copy_route) {
+        fprintf(stderr, "Potts copy mode must be auto, reference or coalesced\n");
         return 2;
     }
-    const bool coalesced_copy = strcmp(copy_mode, "coalesced") == 0
-        || (strcmp(copy_mode, "auto") == 0 && params.R >= 128 && params.N >= 32);
+    const bool coalesced_copy = strcmp(copy_route, "coalesced") == 0;
     params.fullLatticeByteSize =
         (size_t)params.R * (size_t)params.N * sizeof(char);
     params.singleIntRowByteSize = (size_t)params.R * sizeof(int);
@@ -428,7 +426,7 @@ int main(int argc, char* argv[]) {
         CUDA_CHECK(cudaMemcpy(device.update, host.update,
                               params.singleIntRowByteSize,
                               cudaMemcpyHostToDevice));
-        update_replicas(device, params);
+        update_replicas(device, params, copy_mode);
         ++completed_shells;
         if (checkpoint_enabled
                 && completed_shells

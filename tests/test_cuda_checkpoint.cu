@@ -173,3 +173,49 @@ POTTS_TEST_CASE("CUDA Potts q=2,3,4 checkpoint continuations are bitwise exact")
         require_equal(continued, uninterrupted);
     }
 }
+
+POTTS_TEST_CASE("CUDA forced coalesced Potts copy matches reference for odd rows") {
+    constexpr int L = 7, N = L * L, R = 37, culled = 13;
+    PottsParams params{};
+    params.L = L; params.N = N; params.R = R; params.blocks = 2;
+    params.threads = 32; params.q = 4;
+    params.fullLatticeByteSize = static_cast<size_t>(N) * R;
+    params.singleIntRowByteSize = static_cast<size_t>(R) * sizeof(int);
+    std::vector<char> initial(params.fullLatticeByteSize);
+    std::vector<int> energies(R), updates(R);
+    for (int r = 0; r < R; ++r) {
+        energies[r] = r * 17 - 9;
+        updates[r] = r < culled ? R - culled + (r % culled) : r;
+        for (int j = 0; j < N; ++j)
+            initial[static_cast<size_t>(r) * N + j] = (r + j) % 4;
+    }
+    PottsMemoryPointers reference{}, candidate{};
+    for (auto* device : {&reference, &candidate}) {
+        cuda_require(cudaMalloc(&device->spin, params.fullLatticeByteSize));
+        cuda_require(cudaMalloc(&device->E, params.singleIntRowByteSize));
+        cuda_require(cudaMalloc(&device->update, params.singleIntRowByteSize));
+        cuda_require(cudaMemcpy(device->spin, initial.data(), params.fullLatticeByteSize,
+                                cudaMemcpyHostToDevice));
+        cuda_require(cudaMemcpy(device->E, energies.data(), params.singleIntRowByteSize,
+                                cudaMemcpyHostToDevice));
+        cuda_require(cudaMemcpy(device->update, updates.data(), params.singleIntRowByteSize,
+                                cudaMemcpyHostToDevice));
+    }
+    POTTS_REQUIRE(std::string(potts_copy_route(params, "auto")) == "reference");
+    POTTS_REQUIRE(std::string(potts_copy_route(params, "coalesced")) == "coalesced");
+    update_replicas(reference, params, "reference");
+    update_replicas(candidate, params, "coalesced");
+    std::vector<char> a(initial.size()), b(initial.size());
+    std::vector<int> ea(R), eb(R);
+    cuda_require(cudaMemcpy(a.data(), reference.spin, a.size(), cudaMemcpyDeviceToHost));
+    cuda_require(cudaMemcpy(b.data(), candidate.spin, b.size(), cudaMemcpyDeviceToHost));
+    cuda_require(cudaMemcpy(ea.data(), reference.E, params.singleIntRowByteSize,
+                            cudaMemcpyDeviceToHost));
+    cuda_require(cudaMemcpy(eb.data(), candidate.E, params.singleIntRowByteSize,
+                            cudaMemcpyDeviceToHost));
+    POTTS_REQUIRE(a == b);
+    POTTS_REQUIRE(ea == eb);
+    for (auto* device : {&reference, &candidate}) {
+        cudaFree(device->update); cudaFree(device->E); cudaFree(device->spin);
+    }
+}

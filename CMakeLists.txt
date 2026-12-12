@@ -99,6 +99,7 @@ if(BUILD_TESTING AND MCPA_BUILD_TESTS)
         "CUDA cooling and heating open and frozen trajectories are bitwise exact"
         "CUDA mixed cooling and heating trajectories are bitwise exact"
         "CUDA Potts q=2,3,4 checkpoint continuations are bitwise exact"
+        "CUDA forced coalesced Potts copy matches reference for odd rows"
     )
 
     foreach(case_name IN LISTS MCPA_POTTS_CUDA_CASES)
