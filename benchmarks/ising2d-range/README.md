@@ -1,10 +1,10 @@
 # 2D Ising packing crossover, 2026-12-12
 
-The current auto rule can select a slower kernel for short rows or small
+The pre-v1 auto rule tested here could select a slower kernel for short rows or small
 populations. Keep the byte implementation. The next policy experiment is
 to use the original byte population footprint relative to cache as well as
 L, R and sweep count. Test the transition on the intended GPU before
-adopting a cutoff. No runtime policy changed in this audit.
+adopting a cutoff. No runtime policy changed in this audit. The later [v1 walk comparison](../ising2d-walk/README.md) tests the new gate. Use d4b7257 to reproduce the original selector.
 
 ## Measured cases
 

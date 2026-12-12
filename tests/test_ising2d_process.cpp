@@ -68,14 +68,28 @@ void check_bounded_process(bool heating) {
     const int seed = heating ? 8802 : 8801;
     const std::string command
         = "MCPA_OUTPUT_ROOT='" + root.string()
-        + "' MCPA_DETAILED_CAP=3 MCPA_DETERMINISTIC_RUN_METADATA=1 '"
+        + "' MCPA_KERNEL=auto MCPA_DETAILED_CAP=3 MCPA_DETERMINISTIC_RUN_METADATA=1 '"
         + ising_process_binary()
         + "' " + std::to_string(seed) + " 3 1 32 1 "
-        + (heating ? "1" : "0") + " >'" + log.string() + "' 2>&1";
+        + (heating ? "1 --kernel packed:7" : "0") + " >'" + log.string() + "' 2>&1";
     const int raw_status = std::system(command.c_str());
     ISING_REQUIRE(raw_status != -1);
     ISING_REQUIRE(WIFEXITED(raw_status));
     ISING_REQUIRE(WEXITSTATUS(raw_status) == 0);
+
+    std::ifstream run_log(log);
+    std::string line;
+    int decisions = 0;
+    while (std::getline(run_log, line)) {
+        if (line.find("Ising kernel=") != 0) continue;
+        ++decisions;
+        const std::string expected = heating
+            ? "Ising kernel=packed group=7 reason=explicit policy=v1 requested=packed:7"
+            : "Ising kernel=reference group=0 reason=small-workload policy=v1 requested=auto";
+        ISING_REQUIRE(line.find(expected) == 0);
+        ISING_REQUIRE(line.find("trial_replicas=0 trial_sweeps=0") != std::string::npos);
+    }
+    ISING_REQUIRE(decisions == 1);
 
     const std::filesystem::path output = root / "2DIsing";
     ISING_REQUIRE(std::filesystem::is_directory(output));

@@ -391,10 +391,18 @@ void write_shell(OutputFiles& files, const ResampleResult& resample,
 }
 
 int run(int argc, char* argv[]) {
-    if (argc < 7 || argc > 9) {
+    const char* configured_kernel = std::getenv("MCPA_KERNEL");
+    std::string kernel_mode = configured_kernel ? configured_kernel : "auto";
+    if (argc >= 2 && std::string(argv[argc - 1]) == "--kernel")
+        throw std::invalid_argument("--kernel requires a mode");
+    if (argc >= 9 && std::string(argv[argc - 2]) == "--kernel") {
+        kernel_mode = argv[argc - 1];
+        argc -= 2;
+    }
+    if (argc < 7 || argc > 9 || (argc >= 8 && std::string(argv[7]) == "--kernel")) {
         std::cerr << "Usage: " << argv[0]
                   << " seed L blocks threads nSteps heat"
-                     " [checkpoint_dir|none] [checkpoint_every_shells]\n"
+                     " [checkpoint_dir|none] [checkpoint_every_shells] [--kernel MODE]\n"
                      "  heat: 0=cooling, 1=heating\n";
         return 2;
     }
@@ -418,8 +426,6 @@ int run(int argc, char* argv[]) {
     if (shape.site_count > std::numeric_limits<int>::max() / sweeps)
         throw std::overflow_error("L^2*nSteps exceeds the engine attempt range");
 
-    const char* configured_kernel = std::getenv("MCPA_KERNEL");
-    const std::string kernel_mode = configured_kernel ? configured_kernel : "auto";
     validate_kernel_mode(kernel_mode);
 
     int detailed_cap = 100;
@@ -536,6 +542,10 @@ int run(int argc, char* argv[]) {
     const EquilibrationPlan plan(device.engine, shape, sweeps, boundary, direction, kernel_mode);
     std::cout << "Ising kernel=" << (plan.group_size() ? "packed" : "reference")
               << " group=" << plan.group_size() << " reason=" << plan.reason()
+              << " policy=v1 requested=" << kernel_mode
+              << " model=ising2d L=" << L << " R=" << replicas
+              << " nSteps=" << sweeps << " attempts_per_replica=" << shape.site_count * sweeps
+              << " spin_bytes=" << spin_bytes(shape)
               << " gpu=" << properties.name << " L2_bytes=" << properties.l2CacheSize
               << " trial_replicas=" << plan.trial_replicas()
               << " trial_sweeps=" << plan.trial_sweeps()

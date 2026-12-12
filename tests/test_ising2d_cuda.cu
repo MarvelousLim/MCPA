@@ -708,7 +708,8 @@ ISING_TEST_CASE("CUDA automatic plan uses cache without trials") {
                            WalkDirection::cooling, "auto");
     ISING_REQUIRE(plan.trial_replicas() == 0);
     ISING_REQUIRE(plan.trial_sweeps() == 0);
-    ISING_REQUIRE(std::string(plan.reason()) == "cache-estimate" ||
+    ISING_REQUIRE(std::string(plan.reason()) == "population-fits-l2" ||
+                  std::string(plan.reason()) == "cache-estimate" ||
                   std::string(plan.reason()) == "insufficient-cache");
     fixture.compare_everything();
     require_cuda(plan.run(fixture.production(), 0), "automatic grouped launch");
@@ -716,6 +717,35 @@ ISING_TEST_CASE("CUDA automatic plan uses cache without trials") {
         fixture.reference(), fixture.shape(), 10, 0, false);
     synchronize("automatic grouped reference");
     fixture.compare_everything();
+}
+
+ISING_TEST_CASE("CUDA automatic selector gates packing by original population size") {
+    int device_index = 0;
+    cudaDeviceProp properties{};
+    require_cuda(cudaGetDevice(&device_index), "get selector test device");
+    require_cuda(cudaGetDeviceProperties(&properties, device_index),
+                 "get selector test GPU properties");
+    // Use the two adjacent populations around the L2 crossover. Both
+    // must clear the minimum-work and replica cutoffs.
+    constexpr int L = 32;
+    constexpr int bytes = L * L * sizeof(Spin);
+    const int first = 1 + (properties.l2CacheSize - 1) / bytes;
+    if (first <= 128) return;  // No such pair on a device with tiny L2.
+    DeviceFixture fixture(L, first);
+    const auto smaller = mcpa::ising2d::make_engine_shape(L, first - 1);
+    EquilibrationPlan below(fixture.production(), smaller, 10, 0,
+                            WalkDirection::cooling, "auto");
+    ISING_REQUIRE(below.group_size() == 0);
+    ISING_REQUIRE(std::string(below.reason()) == "population-fits-l2");
+    ISING_REQUIRE(below.trial_replicas() == 0);
+    ISING_REQUIRE(below.trial_sweeps() == 0);
+
+    EquilibrationPlan packed(fixture.production(), fixture.shape(), 10, 0,
+                             WalkDirection::cooling, "auto");
+    ISING_REQUIRE(packed.group_size() > 0);
+    ISING_REQUIRE(std::string(packed.reason()) == "cache-estimate");
+    ISING_REQUIRE(packed.trial_replicas() == 0);
+    ISING_REQUIRE(packed.trial_sweeps() == 0);
 }
 
 ISING_TEST_CASE("CUDA explicit benchmark uses disposable replicas") {

@@ -113,6 +113,7 @@ if(BUILD_TESTING AND MCPA_BUILD_TESTS)
         "CUDA packed equilibration supports N=10000"
         "CUDA equilibration plan rejects invalid mode strings"
         "CUDA automatic plan uses cache without trials"
+        "CUDA automatic selector gates packing by original population size"
         "CUDA explicit benchmark uses disposable replicas"
     )
 

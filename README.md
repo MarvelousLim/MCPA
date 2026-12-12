@@ -78,12 +78,13 @@ contract above.
 ## Automatic CUDA kernel selection
 
 The simulator selects an equilibration kernel once after initialization or
-checkpoint restore. Existing command lines use `MCPA_KERNEL=auto`. The library
+checkpoint restore. The default is `auto`. Append `--kernel MODE` to override
+the `MCPA_KERNEL` environment variable for a single run. The library
 function `equilibrate` remains the original byte-spin implementation.
 
-| MCPA_KERNEL | Behavior |
+| Mode | Behavior |
 |---|---|
-| `auto` | Estimate the group from L2 and the packed spin footprint. No trial kernels. |
+| `auto` | Use policy v1 below. No trial kernels. |
 | `benchmark` | Opt into timing and comparing the byte and packed kernels on disposable copies. |
 | `reference` | Always use the byte kernel. No tuning. |
 | `packed` | Use the cache-based initial group estimate without timing. |
@@ -94,7 +95,7 @@ output directories when comparing runs with the same parameters.
 
 ```bash
 MCPA_OUTPUT_ROOT=auto-run ./build/main_2d_ising 173 100 512 256 10 0 none
-MCPA_OUTPUT_ROOT=base-run MCPA_KERNEL=reference ./build/main_2d_ising 173 100 512 256 10 0 none
+MCPA_OUTPUT_ROOT=base-run ./build/main_2d_ising 173 100 512 256 10 0 none --kernel reference
 ```
 
 Only this engine's binary ±1 spins are supported. Each packed group temporarily
@@ -104,8 +105,11 @@ The group size never changes R, L, sweep count, RNG streams, checkpoint schema
 or sampling. Both the generic L path and the L=100 specialization use the same
 periodic neighbors and strict constraints.
 
-Auto uses the original byte kernel for fewer than 128 replicas or fewer
-than one million attempted flips per shell (`R * L² * nSteps`). Otherwise
+Policy v1 keeps the byte kernel for fewer than 128 replicas, fewer
+than one million attempted flips per shell (`R * L² * nSteps`), or a byte
+spin population (`R * L²` bytes) strictly smaller than the GPU's L2 cache.
+Equality is eligible for packing. This last gate applies only to auto.
+For the remaining workloads,
 a packed replica occupies `4 * ceil(L² / 32)` bytes. Divide half the active
 GPU's L2 size by that footprint, round down to a power of two, then cap at
 R. If fewer than 128 rows fit or packed scratch is unavailable, auto uses
@@ -131,15 +135,17 @@ time by more than 2%. A mismatch or insufficient trial memory selects the
 reference. CUDA execution errors propagate. Forced packed modes fail if
 their scratch allocation cannot be satisfied.
 
-The startup log reports the selected group (zero means reference), GPU,
+The startup log reports policy version, requested mode, kernel, L, R,
+sweeps, attempts per replica, spin bytes, selected group (zero means reference), GPU,
 trial size, decision reason and selection time. Selection is outside the
 per-shell timers. The plan lasts for this process only. Default startup and restart both
 report `trial_replicas=0 trial_sweeps=0`. Explicit benchmark mode retunes
 from the current boundary on restart.
 
 The [offline size sweep](benchmarks/ising2d-range/README.md) found
-slowdowns on small lattices, especially with few sweeps. Use
-`MCPA_KERNEL=reference` for known slow cases.
+slowdowns on small lattices, especially with few sweeps. This motivated
+the population gate. See the [complete walk comparison](benchmarks/ising2d-walk/README.md)
+for process times and output validation.
 
 ### Local validation
 
@@ -151,7 +157,7 @@ measured 0.94 ms cooling and 0.93 ms heating for plan construction. Both
 directions reproduced the reference total of 4173824280 accepted flips.
 This check covered the total, while the CUDA tests compare individual states.
 
-All 35 tests passed. With deterministic timing and metadata enabled,
+In the earlier validation, all 35 tests passed. With deterministic timing and metadata enabled,
 reference, auto and packed:257 runs at seed 173, L=12, R=16384 and one
 sweep produced identical tables through the ±288 endpoints. To calibrate
 for a different GPU, compare the estimate with explicit benchmark mode
@@ -163,7 +169,7 @@ The production entry point is:
 
 ```bash
 ./build/main_2d_ising seed L blocks threads nSteps heat \
-    [checkpoint_dir|none] [checkpoint_every_shells]
+    [checkpoint_dir|none] [checkpoint_every_shells] [--kernel MODE]
 ```
 
 `heat` is exactly `0` for cooling or `1` for heating. `L >= 3`; blocks,

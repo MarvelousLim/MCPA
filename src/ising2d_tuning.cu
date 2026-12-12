@@ -213,6 +213,13 @@ EquilibrationPlan::EquilibrationPlan(DeviceEngineView device, EngineShape shape,
     cudaDeviceProp gpu{};
     check(cudaGetDevice(&index));
     check(cudaGetDeviceProperties(&gpu, index));
+    // Below L2 capacity, the byte layout can already benefit from reuse.
+    // Keep equality eligible for packing. Forced and timed modes bypass this gate.
+    if (automatic && gpu.l2CacheSize > 0 &&
+        spin_bytes(shape) < static_cast<std::size_t>(gpu.l2CacheSize)) {
+        reason_ = "population-fits-l2";
+        return;
+    }
     const auto words = words_per_row(shape);
     const auto row = sizeof(unsigned) * words;
     // Center the search on a power of two using at most half the L2 cache.
