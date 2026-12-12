@@ -1,23 +1,16 @@
-# MCPA 2D Ising migration
+# MCPA · 2D Ising
 
-This branch now has an authoritative model target for the conventional
-nearest-neighbor Ising model on a periodic square lattice:
+This CUDA simulator runs microcanonical population annealing (MCPA) on a
+periodic square lattice. It follows a population through decreasing or
+increasing energy bounds and records culling, magnetization and family
+statistics. One process can run several independent seeds.
 
-\[
-H = -\sum_{\langle ij\rangle} s_i s_j, \qquad s_i\in\{-1,+1\}.
-\]
+[Build](#build) · [Run](#run) · [Spin storage](#spin-storage) · [Optimizations](#optimizations) · [Output](#output) · [Checkpoints](#checkpoints) · [Tests](#tests)
 
-The historical `2DIsing` branch name was misleading: its old simulator was a
-spin-1 Blume-Capel prototype. That source, old Visual Studio project, cached
-notebook, reference tables, and cluster instruction file remain recoverable in
-Git history but are intentionally absent from the maintained tree. New work
-must use the `mcpa_ising2d` library. Its pure model contract is in
-`include/mcpa/ising2d_model.hpp`; its first stochastic CUDA engine interface is
-in `include/mcpa/ising2d_cuda.hpp`.
+## Model
 
-[Which optimization will my run use?](#automatic-route-map)
-
-## Model contract
+The [Ising model](include/mcpa/ising2d_model.hpp) has energy
+$H = -\sum_{\langle i,j\rangle} s_i s_j$ with unit coupling.
 
 - The lattice is an `L x L` square torus in row-major order, with `L >= 3`.
 - Every spin is exactly `-1` or `+1`.
@@ -30,55 +23,98 @@ in `include/mcpa/ising2d_cuda.hpp`.
 - The model API supplies initial sentinels one integer outside the exact
   spectrum, so the first strict constraint admits every state.
 
-## CUDA engine contract
+Each shell starts with local spin flips under the current bound. The next
+bound is the highest occupied energy below it for cooling, or the lowest
+above it for heating. Replicas outside the new strict bound are replaced
+by copies of survivors. The fraction replaced is the culling factor.
 
-`DevicePopulationView` and `DeviceEngineView` are non-owning, explicitly typed
-production memory views. Spins are replica-major, tracked energies use signed
-64-bit `Energy`, accepted flips use unsigned 64-bit `FlipCount`, and generator
-storage is the concrete CUDA `curandStatePhilox4_32_10_t` type. One CUDA thread
-owns each replica throughout a kernel call.
+## Build
 
-The RNG-consumption contract is exact and part of this API:
+Use Linux, CMake 3.22 or newer, CUDA 12.4 with cuRAND, and GCC 11.
+The CPU tests still need the CUDA toolkit to build. Simulations and GPU
+tests require an NVIDIA GPU. From the repository root, run
 
-1. `initialize_philox` calls `curand_init(seed, replica, 0, state)` once for
-   each replica. It consumes no `curand()` output words.
-2. `initialize_population` copies that state to a thread-local value and calls
-   `curand()` exactly `L^2` times, in increasing row-major site order. The low
-   bit maps `0` to `-1` and `1` to `+1`. It writes full energy, zero flips, and
-   the advanced state.
-3. `equilibrate` makes exactly `L^2 * sweeps` attempts per replica and consumes
-   exactly one `curand()` word per attempt. `word % L^2` selects the site. The
-   only Ising proposal is the deterministic sign flip, so there is no proposal
-   draw. Rejection still consumes the site-selection word.
-4. A cooling proposal is accepted only for `E_candidate < U`; a heating
-   proposal only for `E_candidate > U`. Each call replaces `flip_counts[r]`
-   with that call's accepted count and always stores the advanced Philox state.
-5. `compute_energies` consumes no RNG and does not alter flip counts.
+```bash
+./test.sh cpu
+cmake --build build --target main_2d_ising
+```
 
-Changing draw count, draw order, low-bit mapping, modulo site selection, or
-state write-back is a trajectory compatibility break. CUDA tests implement a
-separate reference kernel and compare spins, tracked energies, flip counts, and
-every byte of every Philox state for open, frozen, and mixed cooling/heating
-trajectories.
+The first command configures CMake and runs the CPU tests. The second
+builds the simulator. The scripts default to architecture 70. To target
+a different GPU, set `MCPA_CUDA_ARCHITECTURES` before configuring
+(for example, `export MCPA_CUDA_ARCHITECTURES=89` for an RTX 4060).
+Use `CUDACXX` and `CXX` to override the compiler paths.
 
-Replica resampling has a separate checkpoint-ready PCG32 state consisting of
-the two exact 64-bit words `state` and `stream`; it never calls `rand()`.
-Seeding and every parent draw update that explicit value. An ordinary shell
-uses exactly one PCG32 word per culled child. A terminal full cull and a
-no-next-shell result consume no parent words. Cooling selects `max(E < U)` and
-then culls `E >= U`; heating selects `min(E > U)` and culls `E <= U`. The host
-API distinguishes `ok`, `terminal_full_cull`, and `no_next_shell` and preserves
-the full signed-64-bit shell value and exact unsigned cull count.
+## Run
 
-Physical replica copying is a two-kernel gather/commit through a population-sized
-scratch buffer. One warp copies a changed row. Both phases skip unchanged
-destinations. This immutable snapshot prevents an in-place child
-write from corrupting a source used by another child. Spins and energies are
-copied; Philox streams and per-call flip counters stay attached to destination
-slots. Thus resampling does not alter the equilibration RNG-consumption
-contract above.
+Use a fresh output location for each new run. The examples below assume
+the default build directory.
 
-## Automatic CUDA kernel selection
+Try a small cooling run with 128 replicas and no checkpoints.
+
+```bash
+MCPA_OUTPUT_ROOT=example ./build/main_2d_ising 173 8 1 128 1 0 none
+```
+
+The full argument order is
+
+```text
+./build/main_2d_ising seed L blocks threads nSteps heat \
+    [checkpoint_dir|none] [checkpoint_every_shells] [--kernel MODE] [--runs COUNT] [--execution MODE]
+```
+
+`heat` is exactly `0` for cooling or `1` for heating. `L >= 3`. Blocks,
+threads, and `nSteps` are positive. Their products and the GPU launch limits
+are checked before allocation. `blocks * threads` defines the replica count.
+The unsigned decimal seed initializes both Philox and the independent host
+PCG. Any parse, range, CUDA, directory, allocation, or required-file failure
+stops the run with a nonzero exit status.
+
+One sweep makes L² attempted flips per replica. Keep threads at or below
+1,024 and within the device limit. Checkpoints are off by default. To save
+every five completed shells, replace `none` with `checkpoints 5`.
+See [seed packages](#small-packages-and-profiling) for `--runs`.
+
+## Spin storage
+
+| Stage | Bits per spin | Layout |
+|---|---:|---|
+| Live population and reference updates | 8 | Signed byte, one contiguous row per replica |
+| Packed updates | 1 | Temporary 32-bit words, padded at the end of each replica |
+| Checkpoint v2 | 8 | Signed bytes, independent of the selected kernel |
+
+The live spins occupy `R × L²` bytes per walk. Replica copying needs a
+second array of the same size. Packing adds `group × 4 × ceil(L² / 32)`
+bytes for the active group. It reduces the data touched by repeated random
+spin lookups while both full arrays remain allocated. Energies, RNG states
+and other buffers also need memory.
+
+Only this engine's binary ±1 spins are supported. Each packed group temporarily
+stores 32 spins per word. One thread advances one replica in original order.
+The kernel unpacks to the usual byte array before resampling or measurement.
+The group size never changes R, L, sweep count, RNG streams, checkpoint schema
+or sampling. Both the generic L path and the L=100 specialization use the same
+periodic neighbors and strict constraints.
+
+### Compare the five models
+
+The values below are **bits per spin**. Live storage holds the population
+between shells. The update column shows what the equilibration kernel
+uses. Checkpoint sizes exclude padding, energies, RNG state and metadata.
+
+| Model | Live | Update | Checkpoint | Automatic optimization |
+|---|---:|---:|---:|---|
+| [1D Ising](https://github.com/MarvelousLim/MCPA/tree/1DIsing#optimizations) | 8 | 8 | 1 | Reuse the CUDA context across seeds |
+| [2D Ising](https://github.com/MarvelousLim/MCPA/tree/2DIsing#optimizations) | 8 | 8 or 1 | 8 | Batch small walks or pack one walk in groups |
+| [Baxter–Wu](https://github.com/MarvelousLim/MCPA/tree/2DBaxterWu#optimizations) | 32 | 32 or 1 | 2 | Pack groups sized for the GPU cache |
+| [Blume–Capel](https://github.com/MarvelousLim/MCPA/tree/2DBlumeCapel#optimizations) | 32 | 32 | 2 | Reuse the CUDA context across seeds |
+| [Potts](https://github.com/MarvelousLim/MCPA/tree/2DPotts_v2#optimizations) | 8 | 8 | 8 | Copy resampled replicas with one warp per row |
+
+One bit distinguishes two spin values. Blume–Capel needs three values,
+and Potts supports up to four. Even for binary spins, temporary packing
+does not remove the live population from GPU memory.
+
+## Optimizations
 
 Two decisions are automatic. The [package policy](#small-packages-and-profiling)
 chooses how many independent seeds share a GPU launch. The kernel policy
@@ -100,20 +136,13 @@ function `equilibrate` remains the original byte-spin implementation.
 | `packed` | Use the cache-based initial group estimate without timing. |
 | `packed:8192` | Force a positive group size, capped at R. No tuning. |
 
-For example, the following commands show the default and override. Use separate
+These are production-sized commands for the default and override. Use separate
 output directories when comparing runs with the same parameters.
 
 ```bash
 MCPA_OUTPUT_ROOT=auto-run ./build/main_2d_ising 173 100 512 256 10 0 none
 MCPA_OUTPUT_ROOT=base-run ./build/main_2d_ising 173 100 512 256 10 0 none --kernel reference
 ```
-
-Only this engine's binary ±1 spins are supported. Each packed group temporarily
-stores 32 spins per word. One thread advances one replica in original order.
-The kernel unpacks to the usual byte array before resampling or measurement.
-The group size never changes R, L, sweep count, RNG streams, checkpoint schema
-or sampling. Both the generic L path and the L=100 specialization use the same
-periodic neighbors and strict constraints.
 
 Policy v1 keeps the byte kernel for fewer than 128 replicas, fewer
 than one million attempted flips per shell (`R * L² * nSteps`), or a byte
@@ -162,7 +191,7 @@ The width counts seeds, while the packed group counts replicas per seed.
 
 ### Optional benchmark mode
 
-Only `--kernel benchmark` or `MCPA_KERNEL=benchmark` requests trials. It uses the same small-work cutoff
+Trials require `--kernel benchmark` or `MCPA_KERNEL=benchmark`. Benchmark mode uses the same small-work cutoff
 and tests half, center, double and the trial population, clamped to the
 sample. Temporary arrays use at most 384 MiB or half the available memory,
 whichever is smaller. It copies at most 32768 replicas and limits trial
@@ -187,34 +216,6 @@ The [offline size sweep](benchmarks/ising2d-range/README.md) found
 slowdowns on small lattices, especially with few sweeps. This motivated
 the population gate. See the [complete walk comparison](benchmarks/ising2d-walk/README.md)
 for process times and output validation.
-
-### Validation and reproduction
-
-The [complete walk comparison](benchmarks/ising2d-walk/README.md) records
-process timings and scientific output hashes for both routes. The L=100,
-R=131072, ten-sweep measurement covers the first four cooling shells only.
-On the RTX 4060 Laptop GPU the selector used groups of 8192 replicas.
-
-The [independent seed comparison](benchmarks/small/README.md#concurrent-walks)
-covers cooling and heating, uneven groups and the serial fallback. Run
-`./test.sh all` for the CPU, CUDA, process and checkpoint tests. They check
-spins, tracked energies, flip counts, Philox state and restart behavior.
-
-## Functional simulator and output
-
-The production entry point is:
-
-```bash
-./build/main_2d_ising seed L blocks threads nSteps heat \
-    [checkpoint_dir|none] [checkpoint_every_shells] [--kernel MODE] [--runs COUNT] [--execution MODE]
-```
-
-`heat` is exactly `0` for cooling or `1` for heating. `L >= 3`; blocks,
-threads, and `nSteps` are positive; their products and the GPU launch limits
-are checked before allocation. `blocks * threads` defines the replica count.
-The unsigned decimal seed initializes both Philox and the independent host
-PCG. Any parse, range, CUDA, directory, allocation, or required-file failure
-stops the run with a nonzero exit status.
 
 ### Small packages and profiling
 
@@ -274,18 +275,11 @@ Startup covers device discovery and CUDA setup. Allocation includes device
 and host buffers. Initialization includes seeding or state upload. Statistics
 covers CPU shell and family calculations. Output covers writing and flushing
 the tables and printing each shell. The main table's `copy_d2h_seconds`
-now includes reducing spins to exact signed magnetizations on the GPU
+includes reducing spins to exact signed magnetizations on the GPU
 before transferring those sums, energies and flip counts. Full spin
 arrays are still captured for checkpoints. See [measurements and scripts](benchmarks/small/README.md).
 
-### Checkpoint and output behavior
-
-Checkpointing is disabled when the optional argument is omitted or is `none`.
-An enabled directory is created recursively; the positive interval defaults to
-one completed shell. A checkpoint is taken only after safe replica copying and
-output flushing, when GPU spins/energies, host families/order, the strict
-boundary, completed-shell count, Philox states, and PCG state all describe the
-same offspring population.
+## Output
 
 `MCPA_OUTPUT_ROOT` selects the root (default `./datasets`). The simulator
 recursively creates its `2DIsing` child and writes exactly three common files:
@@ -295,7 +289,7 @@ recursively creates its `2DIsing` child and writes exactly three common files:
   culling fraction, status, per-shell wall timings, and population genealogy.
   Its first data row also records the GPU name, compute capability, total
   memory, free memory immediately before and after the run allocations, and
-  CUDA driver/runtime versions; later rows contain `NA` in those seven fields,
+  CUDA driver/runtime versions. Later rows contain `NA` in those seven fields,
   keeping the table rectangular without repeating run metadata.
 - `{prefix}_agg_stats.txt` records exact shell and population count, flip-count
   sum/mean/rate, Ising `|M|` and `M^2`, and pre-resampling shell genealogy.
@@ -304,13 +298,21 @@ recursively creates its `2DIsing` child and writes exactly three common files:
 
 `MCPA_DETAILED_CAP` is a validated nonnegative integer (default 100). Its value
 and the literal policy `first_replica_indices_at_shell` are written on every
-detailed row; detailed output is capped deterministically and is never a
+detailed row. Detailed output is capped deterministically and is never a
 random sample. A successful walk ends immediately after writing exactly one
 `terminal_full_cull` row with `nCull=R` and `X=1`. An unexpected
 `no_next_shell` before that terminal event is a failed run, preventing an
 apparently complete but truncated dataset.
 
-## Checkpoint contract
+## Checkpoints
+
+To resume, repeat the same command with the original output root and
+checkpoint directory. Checkpointing is disabled when the optional argument is omitted or is `none`.
+An enabled directory is created recursively. The positive interval defaults to
+one completed shell. A checkpoint is taken only after safe replica copying and
+output flushing, when GPU spins/energies, host families/order, the strict
+boundary, completed-shell count, Philox states, and PCG state all describe the
+same offspring population.
 
 The model-specific version-2 payload stores `Spin` as exact signed bytes,
 `Energy` as signed 64-bit integers, and preserves the complete run identity:
@@ -332,20 +334,17 @@ The opaque Philox payload is byte-exact but remains a CUDA/cuRAND ABI object:
 continuation assumes a compatible toolkit representation, and a different
 `sizeof(curandStatePhilox4_32_10_t)` is rejected. Durable rotation currently
 targets the project's POSIX/Linux environment (`fsync` plus atomic `rename`).
-Recovery is shell-aligned; work inside an unfinished equilibration shell is
+Recovery is shell-aligned. Work inside an unfinished equilibration shell is
 intentionally replayed from the preceding checkpoint.
 
 On resume, each of the three output tables is required to exist and is
 truncated to its stored byte offset before append. A clean terminal full cull
 writes a synced identity-bearing `.done` marker. A matching completed rerun
 returns success before GPU discovery, directory creation, or output opening,
-so it cannot overwrite a completed dataset; a mismatched done identity is an
+so it cannot overwrite a completed dataset. A mismatched done identity is an
 error.
 
-## Build and test
-
-The supported migration toolchain is GCC 11 with CUDA 12.4/nvcc and C++17.
-The test entry point configures and builds the authoritative target:
+## Tests
 
 ```bash
 ./test.sh cpu
@@ -357,7 +356,7 @@ The test entry point configures and builds the authoritative target:
 
 Each contract runs separately and prints its verdict immediately. Interactive
 terminals show **PASSED** in green, **FAILED** in red, and **SKIPPED** in
-yellow; redirected output stays plain. Set `MCPA_COLOR=always|never` to
+yellow. Redirected output stays plain. Set `MCPA_COLOR=always|never` to
 override automatic colour detection. Full captured diagnostics are replayed
 only for a failed contract.
 
@@ -365,9 +364,9 @@ only for a failed contract.
 trajectory/copy tests plus bounded production processes, `checkpoint` runs its
 focused category, `all` runs everything, and `list` prints the one-line CTest
 names. Successful test runs suppress configure/build chatter and print one
-final verdict line per named contract; a failure reveals the captured CMake,
+final verdict line per named contract. A failure reveals the captured CMake,
 build, or CTest diagnostics. GPU and process test executables exit
-with code 77 when no NVIDIA device is accessible; CTest marks that result as
+with code 77 when no NVIDIA device is accessible. CTest marks that result as
 skipped. The CPU suite includes the complete 512-state `L=3` DOS, constructed
 states, local flip deltas, geometry, spectrum/sentinels, PCG replay,
 terminal/no-next semantics, and signed-64-bit shell extremes. The direct GPU
@@ -378,4 +377,64 @@ roundtrip, CRC corruption, current/previous rotation, temporary recovery, done
 identity, semantic rejection, direct-GPU cooling/heating continuation, and
 real SIGKILL/restart. The restart tests use deterministic zero timing columns
 so all three resumed tables can be compared byte-for-byte with uninterrupted
-references; normal production runs continue to record measured wall times.
+references. Normal production runs continue to record measured wall times.
+
+### Validation and reproduction
+
+The [complete walk comparison](benchmarks/ising2d-walk/README.md) records
+process timings and scientific output hashes for both routes. The L=100,
+R=131072, ten-sweep measurement covers the first four cooling shells only.
+On the RTX 4060 Laptop GPU the selector used groups of 8192 replicas.
+
+The [independent seed comparison](benchmarks/small/README.md#concurrent-walks)
+covers cooling and heating, uneven groups and the serial fallback. Run
+`./test.sh all` for the CPU, CUDA, process and checkpoint tests. They check
+spins, tracked energies, flip counts, Philox state and restart behavior.
+
+### CUDA engine contract
+
+`DevicePopulationView` and `DeviceEngineView` are non-owning, explicitly typed
+production memory views. Spins are replica-major, tracked energies use signed
+64-bit `Energy`, accepted flips use unsigned 64-bit `FlipCount`, and generator
+storage is the concrete CUDA `curandStatePhilox4_32_10_t` type. One CUDA thread
+owns each replica throughout a kernel call.
+
+The RNG-consumption contract is exact and part of this API:
+
+1. `initialize_philox` calls `curand_init(seed, replica, 0, state)` once for
+   each replica. It consumes no `curand()` output words.
+2. `initialize_population` copies that state to a thread-local value and calls
+   `curand()` exactly `L^2` times, in increasing row-major site order. The low
+   bit maps `0` to `-1` and `1` to `+1`. It writes full energy, zero flips, and
+   the advanced state.
+3. `equilibrate` makes exactly `L^2 * sweeps` attempts per replica and consumes
+   exactly one `curand()` word per attempt. `word % L^2` selects the site. The
+   only Ising proposal is the deterministic sign flip, so there is no proposal
+   draw. Rejection still consumes the site-selection word.
+4. A cooling proposal is accepted only for `E_candidate < U`. A heating
+   proposal only for `E_candidate > U`. Each call replaces `flip_counts[r]`
+   with that call's accepted count and always stores the advanced Philox state.
+5. `compute_energies` consumes no RNG and does not alter flip counts.
+
+Changing draw count, draw order, low-bit mapping, modulo site selection, or
+state write-back is a trajectory compatibility break. CUDA tests implement a
+separate reference kernel and compare spins, tracked energies, flip counts, and
+every byte of every Philox state for open, frozen, and mixed cooling/heating
+trajectories.
+
+Replica resampling has a separate checkpoint-ready PCG32 state consisting of
+the two exact 64-bit words `state` and `stream`. It never calls `rand()`.
+Seeding and every parent draw update that explicit value. An ordinary shell
+uses exactly one PCG32 word per culled child. A terminal full cull and a
+no-next-shell result consume no parent words. Cooling selects `max(E < U)` and
+then culls `E >= U`. Heating selects `min(E > U)` and culls `E <= U`. The host
+API distinguishes `ok`, `terminal_full_cull`, and `no_next_shell` and preserves
+the full signed-64-bit shell value and exact unsigned cull count.
+
+Physical replica copying is a two-kernel gather/commit through a population-sized
+scratch buffer. One warp copies a changed row. Both phases skip unchanged
+destinations. This immutable snapshot prevents an in-place child
+write from corrupting a source used by another child. Spins and energies are
+copied. Philox streams and per-call flip counters stay attached to destination
+slots. Thus resampling does not alter the equilibration RNG-consumption
+contract above.
