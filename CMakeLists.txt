@@ -112,7 +112,8 @@ if(BUILD_TESTING AND MCPA_BUILD_TESTS)
         "CUDA automatic packed equilibration plan preserves odd-sized replicas"
         "CUDA packed equilibration supports N=10000"
         "CUDA equilibration plan rejects invalid mode strings"
-        "CUDA automatic plan benchmarks disposable replicas"
+        "CUDA automatic plan uses cache without trials"
+        "CUDA explicit benchmark uses disposable replicas"
     )
 
     foreach(case_name IN LISTS MCPA_ISING2D_CUDA_CASES)

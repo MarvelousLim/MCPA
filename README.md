@@ -83,7 +83,8 @@ function `equilibrate` remains the original byte-spin implementation.
 
 | MCPA_KERNEL | Behavior |
 |---|---|
-| `auto` | Compare the byte kernel and packed groups on copies of the current state. |
+| `auto` | Estimate the group from L2 and the packed spin footprint. No trial kernels. |
+| `benchmark` | Opt into timing and comparing the byte and packed kernels on disposable copies. |
 | `reference` | Always use the byte kernel. No tuning. |
 | `packed` | Use the cache-based initial group estimate without timing. |
 | `packed:8192` | Force a positive group size, capped at R. No tuning. |
@@ -103,17 +104,27 @@ The group size never changes R, L, sweep count, RNG streams, checkpoint schema
 or sampling. Both the generic L path and the L=100 specialization use the same
 periodic neighbors and strict constraints.
 
-The initial group estimate is a power of two targeting half the active GPU's
-L2 capacity, with a 128-replica minimum before capping at R. Auto tests
-half, center, double and the trial population, clamping to the available
-sample. It skips trials below 128 replicas or one million attempted flips.
-Temporary device arrays are budgeted at most 384 MiB or half the available
-memory, whichever is smaller. At most 32768 replicas are copied, and the
-trial limits sweeps to about 134 million attempts in total, with at least
-one sweep. These are startup cost controls. All real shells use all replicas
-and all requested sweeps.
+Auto uses the original byte kernel for fewer than 128 replicas or fewer
+than one million attempted flips per shell (`R * L² * nSteps`). Otherwise
+a packed replica occupies `4 * ceil(L² / 32)` bytes. Divide half the active
+GPU's L2 size by that footprint, round down to a power of two, then cap at
+R. If fewer than 128 rows fit or packed scratch is unavailable, auto uses
+the byte kernel. These thresholds are heuristics. The estimate does not
+guarantee the fastest group on every GPU. Forced packed modes use a
+128-replica floor for the estimate or the requested group, capped at R.
 
-Each candidate must match the reference on the trial spins, energy, flip
+For example, L=100 uses 1252 bytes per packed replica. Half of a 32 MiB L2
+holds 13400 such replicas. With R=131072 and ten sweeps, auto picks 8192.
+This agrees with the best measured group in the earlier local sweep.
+
+Only `MCPA_KERNEL=benchmark` runs trials. It uses the same small-work cutoff
+and tests half, center, double and the trial population, clamped to the
+sample. Temporary arrays use at most 384 MiB or half the available memory,
+whichever is smaller. It copies at most 32768 replicas and limits trial
+sweeps to about 134 million attempts in total, with at least one sweep.
+All real shells use all replicas and all requested sweeps.
+
+In benchmark mode each candidate must match the reference on the trial spins, energy, flip
 counts and Philox bytes. The tuner compares median CUDA event times from
 three runs including packing and unpacking. The packed winner must reduce
 time by more than 2%. A mismatch or insufficient trial memory selects the
@@ -122,28 +133,25 @@ their scratch allocation cannot be satisfied.
 
 The startup log reports the selected group (zero means reference), GPU,
 trial size, decision reason and selection time. Selection is outside the
-per-shell timers. The plan lasts for this process only. Restarting retunes
-from the restored boundary. A fresh run samples the open first shell, so
-the chosen group may not be fastest at every later acceptance rate. Use
-an explicit mode for repeatable performance experiments.
+per-shell timers. The plan lasts for this process only. Default startup and restart both
+report `trial_replicas=0 trial_sweeps=0`. Explicit benchmark mode retunes
+from the current boundary on restart.
 
 ### Local validation
 
-On the RTX 4060 Laptop GPU (SM 89, CUDA 12.4.131, GCC 11.4), auto selected
-8192 in both directions on the L=100, R=131072, ten-sweep mixed fixture
-recorded in commit 37541bb, under
+On the RTX 4060 Laptop GPU (SM 89, CUDA 12.4.131, GCC 11.4), auto chose
+8192 with zero trial replicas and zero trial sweeps for the L=100, R=131072,
+ten-sweep mixed fixture recorded in commit 37541bb under
 `optimization/results/2026-12-12/ising2d/packed100`. A temporary driver
-called the plan on that fixture. Trials used 16384 replicas and one sweep.
-Selection took 1.39 s cooling and 1.66 s heating. Each ten-sweep call
-reproduced the reference total of 4173824280 accepted flips. This check
-covered the total, while the CUDA tests compare individual states.
+measured 0.94 ms cooling and 0.93 ms heating for plan construction. Both
+directions reproduced the reference total of 4173824280 accepted flips.
+This check covered the total, while the CUDA tests compare individual states.
 
-All 34 tests passed. The four process tests also passed with
-`MCPA_KERNEL=packed:7`. With deterministic timing and metadata enabled,
+All 35 tests passed. With deterministic timing and metadata enabled,
 reference, auto and packed:257 runs at seed 173, L=12, R=16384 and one
-sweep produced identical tables through the ±288 endpoints. The next
-performance check is to compare selections across multiple seeds and
-real later shells on the intended GPU.
+sweep produced identical tables through the ±288 endpoints. To calibrate
+for a different GPU, compare the estimate with explicit benchmark mode
+on representative workloads.
 
 ## Functional simulator and output
 

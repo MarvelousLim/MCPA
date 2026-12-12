@@ -367,7 +367,10 @@ void check_equilibration_plan(int L, int replicas, int sweeps,
     fixture.compare_everything();
     ISING_REQUIRE(plan.group_size() >= 0);
     ISING_REQUIRE(plan.group_size() <= replicas);
-    if (mode == "reference") ISING_REQUIRE(plan.group_size() == 0);
+    if (mode == "reference" || mode == "auto") {
+        ISING_REQUIRE(plan.group_size() == 0);
+        ISING_REQUIRE(plan.trial_replicas() == 0);
+    }
     if (mode == "packed:9999")
         ISING_REQUIRE(plan.group_size() == replicas);
     if (mode == "packed:11")
@@ -697,7 +700,25 @@ ISING_TEST_CASE("CUDA packed equilibration supports N=10000") {
                              WalkDirection::heating);
 }
 
-ISING_TEST_CASE("CUDA automatic plan benchmarks disposable replicas") {
+ISING_TEST_CASE("CUDA automatic plan uses cache without trials") {
+    DeviceFixture fixture(100, 257);
+    fixture.initialize(554433);
+    fixture.initialize_population();
+    EquilibrationPlan plan(fixture.production(), fixture.shape(), 10, 0,
+                           WalkDirection::cooling, "auto");
+    ISING_REQUIRE(plan.trial_replicas() == 0);
+    ISING_REQUIRE(plan.trial_sweeps() == 0);
+    ISING_REQUIRE(std::string(plan.reason()) == "cache-estimate" ||
+                  std::string(plan.reason()) == "insufficient-cache");
+    fixture.compare_everything();
+    require_cuda(plan.run(fixture.production(), 0), "automatic grouped launch");
+    reference_equilibrate<<<reference_blocks(257), reference_threads>>>(
+        fixture.reference(), fixture.shape(), 10, 0, false);
+    synchronize("automatic grouped reference");
+    fixture.compare_everything();
+}
+
+ISING_TEST_CASE("CUDA explicit benchmark uses disposable replicas") {
     // This workload clears the auto-tuner's minimum-work threshold while
     // keeping the trial population small enough for a fast correctness test.
     constexpr int replicas = 257;
@@ -708,7 +729,7 @@ ISING_TEST_CASE("CUDA automatic plan benchmarks disposable replicas") {
     const Energy boundary = 0;
     fixture.compare_everything();
     EquilibrationPlan plan(fixture.production(), fixture.shape(), sweeps,
-                           boundary, WalkDirection::cooling, "auto");
+                           boundary, WalkDirection::cooling, "benchmark");
     ISING_REQUIRE(plan.trial_replicas() > 0);
     ISING_REQUIRE(std::string(plan.reason()) == "timed" ||
                   std::string(plan.reason()) == "reference-within-2pct");

@@ -12,7 +12,7 @@ constexpr int threads = 128;
 constexpr std::size_t MiB = 1024 * 1024;
 
 int parse_mode(const std::string& mode) {
-    if (mode == "auto" || mode == "reference" || mode == "packed") return 0;
+    if (mode == "auto" || mode == "benchmark" || mode == "reference" || mode == "packed") return 0;
     if (mode.compare(0, 7, "packed:") == 0) {
         int n = 0;
         for (char c : mode.substr(7)) {
@@ -22,7 +22,7 @@ int parse_mode(const std::string& mode) {
         }
         if (n > 0) return n;
     }
-    throw std::invalid_argument("MCPA_KERNEL must be auto, reference, packed or packed:<positive group>");
+    throw std::invalid_argument("MCPA_KERNEL must be auto, benchmark, reference, packed or packed:<positive group>");
 }
 
 void check(cudaError_t status) {
@@ -203,7 +203,7 @@ EquilibrationPlan::EquilibrationPlan(DeviceEngineView device, EngineShape shape,
         throw std::invalid_argument("invalid Ising equilibration plan");
     if (mode == "reference") return;
     const bool automatic = mode == "auto";
-    if (automatic && (sweeps == 0 || shape.replicas < threads ||
+    if ((automatic || mode == "benchmark") && (sweeps == 0 || shape.replicas < threads ||
                       std::int64_t(shape.site_count) * sweeps * shape.replicas < 1000000)) {
         reason_ = "small-workload";
         return;
@@ -220,11 +220,22 @@ EquilibrationPlan::EquilibrationPlan(DeviceEngineView device, EngineShape shape,
     int center = threads;
     while (std::size_t(center) * 2 <= target) center *= 2;
     Buffer<unsigned> bits;
-    if (!automatic) {
+    if (mode != "benchmark") {
+        // Auto is purely analytic. Only allocate the packed buffer used by real shells.
+        if (automatic && target < threads) {
+            reason_ = "insufficient-cache";
+            return;
+        }
         group_ = std::min(requested ? requested : center, shape.replicas);
         if (std::size_t(group_) * words > std::size_t(gpu.maxGridSize[0]) * 8 ||
-            !bits.allocate(std::size_t(group_) * words))
-            throw std::runtime_error("packed group exceeds available CUDA resources");
+            !bits.allocate(std::size_t(group_) * words)) {
+            if (!automatic)
+                throw std::runtime_error("packed group exceeds available CUDA resources");
+            group_ = 0;
+            reason_ = "insufficient-scratch";
+            return;
+        }
+        if (automatic) reason_ = "cache-estimate";
     } else {
         // Keep both scratch populations independent of all live and checkpoint state.
         std::size_t free_bytes, total_bytes;
