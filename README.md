@@ -5,6 +5,8 @@ square lattice. The simulator keeps the exact integer energy parts
 `E_J=-sum_<ij> sigma_i sigma_j` and `E_delta=sum_i sigma_i^2`, with a decimal
 crystal field represented internally as a reduced rational number.
 
+[Which optimization will my run use?](#consecutive-seed-packages)
+
 ## Build
 
 Requirements are CMake 3.22 or newer, CUDA Toolkit 12.4, and a C++17 compiler.
@@ -116,9 +118,22 @@ energy, observable, or symmetry assumptions into Blume--Capel.
 
 ## Consecutive seed packages
 
-The single-process package route only reuses CUDA process context. It does not
-change the Blume–Capel update kernel or combine populations. An original-build
-comparison at L=4, R=32, one sweep, D=1.96 and cooling ran four seeds both as
+The [execution selector](main/main_bc.cpp) decides whether to reuse the
+CUDA context between consecutive seeds. L, R, `nSteps`, D and GPU cache
+size do not change the route. Each walk retains its own population, RNG
+and stopping condition. The spin-1 update kernel stays the same.
+
+| `--execution` | One seed | Two or more seeds | Context between seeds |
+|---|---|---|---|
+| `auto` (default) | `single` | **`serial`** | Reused |
+| `serial` | `serial` | `serial` | Reused |
+| `reset` | Rejected | `reset` | Reset for comparison |
+
+With `--runs 4`, the first log line for the package includes
+`execution_requested=auto execution=serial run=1/4`. All four seeds run
+one after another in the same process.
+
+An original-build comparison at L=4, R=32, one sweep, D=1.96 and cooling ran four seeds both as
 separate processes and with `--runs 4 --execution auto`. All 12 scientific
 output files matched after excluding per-shell timing and run-specific GPU
 memory metadata. On the local RTX 4060, elapsed time was 1.664 s for separate
